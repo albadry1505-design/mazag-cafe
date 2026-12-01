@@ -1,0 +1,25 @@
+{
+  "id": "/kds-standalone",
+  "name": "Mazag KDS",
+  "short_name": "Mazag KDS",
+  "description": "Mazag Cafe Kitchen Display System",
+  "start_url": "/kds-standalone",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#92400E",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
