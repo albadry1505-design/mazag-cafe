@@ -51,6 +51,7 @@ import {
 } from '@/lib/discount-settings';
 import { ApproverSelect } from '@/components/ApproverSelect';
 import { useManagerApprovers } from '@/hooks/useManagerApprovers';
+import { showQuickPaymentSuccessToast } from '@/components/pos/QuickPaymentToast';
 
 interface LoyaltySettings {
   loyalty_enabled: boolean;
@@ -112,6 +113,8 @@ interface Props {
   onRegisterDismissHandler?: (handler?: () => boolean) => void;
   onPrintBill?: (bill: Bill, reservedWindow?: Window | null) => Promise<void> | void;
   reservePrintWindow?: () => Window | null | undefined;
+  autoPrefillCash?: boolean;
+  quickReturnAfterPayment?: boolean;
   onClose: () => void;
   onConfirm: (
     payments: PrepaidPayment[],
@@ -164,6 +167,8 @@ export default function PrepaidCheckoutModal({
   onRegisterDismissHandler,
   onPrintBill,
   reservePrintWindow,
+  autoPrefillCash = false,
+  quickReturnAfterPayment = false,
   onClose,
   onConfirm,
 }: Props) {
@@ -322,6 +327,7 @@ export default function PrepaidCheckoutModal({
   // When a single tender row was auto-filled for the full remaining due (without manual typing),
   // subsequent discount edits keep that row synced with the updated balance.
   const [autoFilledSingleIndex, setAutoFilledSingleIndex] = useState<number | null>(null);
+  const [initialAutoPrefillApplied, setInitialAutoPrefillApplied] = useState(false);
 
   // Same one-shot reconciliation as PaymentModal: `none` forbids every type, so
   // its cleanup runs once on entry instead of rescheduling every render.
@@ -476,6 +482,8 @@ export default function PrepaidCheckoutModal({
   };
 
   const remaining = preview?.total ?? 0;
+  const walletAmt = toStoredUnit(parseFloat(walletAmount) || 0);
+  const remainingMinor = toMinorUnits(remaining);
 
   // Auto-fill splits to match net total during render when total changes,
   // unless cashier has already edited inputs manually.
@@ -515,7 +523,33 @@ export default function PrepaidCheckoutModal({
     }
   }
 
-  const walletAmt = toStoredUnit(parseFloat(walletAmount) || 0);
+  if (
+    autoPrefillCash &&
+    !initialAutoPrefillApplied &&
+    preview &&
+    !taxLoading &&
+    !recovery &&
+    !success &&
+    !paymentsTouched &&
+    walletAmt === 0 &&
+    remainingMinor > 0
+  ) {
+    const hasAnyAllocated = payments.some((p) => (parseFloat(p.amount) || 0) > 0);
+    setInitialAutoPrefillApplied(true);
+    if (!hasAnyAllocated) {
+      const cashIdx = payments.findIndex(
+        (p) => p.method === 'cash' && p.payment_method_id === undefined,
+      );
+      if (cashIdx >= 0) {
+        const exactStr = formatInput(toDisplayUnit(remainingMinor / minorFactor));
+        setAutoFilledSingleIndex(cashIdx);
+        setPayments((rows) =>
+          rows.map((row, idx) => (idx === cashIdx ? { ...row, amount: exactStr } : row)),
+        );
+      }
+    }
+  }
+
   const totalPaymentMinor =
     payments.reduce((s, p) => s + toMinorUnits(toStoredUnit(parseFloat(p.amount) || 0)), 0) +
     toMinorUnits(walletAmt);
@@ -524,7 +558,6 @@ export default function PrepaidCheckoutModal({
       .filter((p) => p.method !== 'cash')
       .reduce((sum, p) => sum + toMinorUnits(toStoredUnit(Number(p.amount) || 0)), 0) +
     toMinorUnits(walletAmt);
-  const remainingMinor = toMinorUnits(remaining);
   const nonCashExceedsBalance = Boolean(preview) && nonCashTotalMinor > remainingMinor;
 
   const updatePaymentTransactionId = (idx: number, value: string) => {
@@ -848,6 +881,7 @@ export default function PrepaidCheckoutModal({
     const serverDetails = Array.isArray(result.bill.payment_details)
       ? result.bill.payment_details
       : null;
+    let computedChange = 0;
     if (
       serverDetails &&
       serverDetails.some(
@@ -860,28 +894,91 @@ export default function PrepaidCheckoutModal({
           (sum, detail) => sum + toMinorUnits(Number(detail?.change_amount) || 0),
           0,
         ) / minorFactor;
-      setSettledChangeAmount(serverChange > 0 ? serverChange : 0);
-      setSuccess(result);
+      computedChange = serverChange > 0 ? serverChange : 0;
+    } else {
+      const submitted = lastSubmissionRef.current;
+      if (submitted) {
+        const [splitLines, submittedWallet] = submitted;
+        const cashSubmittedMinor = splitLines
+          .filter((line) => line.method === 'cash' && line.payment_method_id === undefined)
+          .reduce((sum, line) => sum + toMinorUnits(Number(line.amount) || 0), 0);
+        const totalSubmittedMinor =
+          splitLines.reduce((sum, line) => sum + toMinorUnits(Number(line.amount) || 0), 0) +
+          toMinorUnits(Number(submittedWallet) || 0);
+        const billTotalMinor = toMinorUnits(Number(result.bill.total) || 0);
+        computedChange =
+          cashSubmittedMinor > 0 && totalSubmittedMinor > billTotalMinor
+            ? (totalSubmittedMinor - billTotalMinor) / minorFactor
+            : 0;
+      } else {
+        computedChange = change > 0 ? change : 0;
+      }
+    }
+
+    if (quickReturnAfterPayment) {
+      const customerSnapshot = result.customer?.phone ? result.customer : null;
+      const tenantSnapshot = currentTenant;
+      showQuickPaymentSuccessToast({
+        title:
+          result.pointsEarned > 0
+            ? t('paymentRecordedWithPoints', { points: result.pointsEarned })
+            : t('paymentRecorded'),
+        totalFormatted: currencyFmt(Number(result.bill.total) || 0),
+        changeLabel: t('changeReturned'),
+        changeFormatted: computedChange > 0 ? currencyFmt(computedChange) : null,
+        printLabel: t('quickPaymentPrint'),
+        onPrint: async () => {
+          const reservedWindow = reservePrintWindow?.();
+          try {
+            if (onPrintBill) {
+              await onPrintBill(result.bill, reservedWindow);
+              return;
+            }
+            if (!tenantSnapshot) {
+              if (reservedWindow && !reservedWindow.closed) reservedWindow.close();
+              return;
+            }
+            const { usePrinterStore } = await import('@/hooks/usePrinter');
+            await usePrinterStore
+              .getState()
+              .printBill(result.bill, tenantSnapshot, undefined, reservedWindow);
+            toast.success(tOrders('printReceipt'));
+          } catch {
+            toast.error(tOrders('printReceiptFailed'));
+          }
+        },
+        whatsappLabel: customerSnapshot ? t('quickPaymentWhatsapp') : undefined,
+        onShareWhatsApp: customerSnapshot?.phone
+          ? async () => {
+              try {
+                const { shareBillViaWhatsApp } = await import('@/lib/whatsapp-share');
+                const opened = await shareBillViaWhatsApp(
+                  result.bill,
+                  {
+                    phone: customerSnapshot.phone!,
+                    country_code: customerSnapshot.country_code || '',
+                  },
+                  {
+                    business_name: tenantSnapshot?.business_name || tCommon('businessNameFallback'),
+                    currency: tenantSnapshot?.currency || '',
+                    country: tenantSnapshot?.country || '',
+                  },
+                  { pointsEarned: result.pointsEarned },
+                  locale,
+                );
+                if (!opened) toast.error(tOrders('whatsappFailed'));
+              } catch {
+                toast.error(tOrders('whatsappFailed'));
+              }
+            }
+          : undefined,
+        closeLabel: t('close'),
+      });
+      onClose();
       return;
     }
-    const submitted = lastSubmissionRef.current;
-    if (submitted) {
-      const [splitLines, submittedWallet] = submitted;
-      const cashSubmittedMinor = splitLines
-        .filter((line) => line.method === 'cash' && line.payment_method_id === undefined)
-        .reduce((sum, line) => sum + toMinorUnits(Number(line.amount) || 0), 0);
-      const totalSubmittedMinor =
-        splitLines.reduce((sum, line) => sum + toMinorUnits(Number(line.amount) || 0), 0) +
-        toMinorUnits(Number(submittedWallet) || 0);
-      const billTotalMinor = toMinorUnits(Number(result.bill.total) || 0);
-      const computedChange =
-        cashSubmittedMinor > 0 && totalSubmittedMinor > billTotalMinor
-          ? (totalSubmittedMinor - billTotalMinor) / minorFactor
-          : 0;
-      setSettledChangeAmount(computedChange);
-    } else {
-      setSettledChangeAmount(change > 0 ? change : 0);
-    }
+
+    setSettledChangeAmount(computedChange);
     setSuccess(result);
   };
 

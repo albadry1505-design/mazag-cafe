@@ -24,7 +24,9 @@ import PaymentModal from '@/components/pos/PaymentModal';
 import CreateCustomerModal from '@/components/pos/CreateCustomerModal';
 import AddonModal from '@/components/pos/AddonModal';
 import RefundModal from '@/components/orders/RefundModal';
-import { sendBillViaFlo } from '@/lib/whatsapp-share';
+import { sendBillViaFlo, shareBillViaWhatsApp } from '@/lib/whatsapp-share';
+import { showQuickPaymentSuccessToast } from '@/components/pos/QuickPaymentToast';
+import { quickPayExistingOrderWithCash } from '@/lib/quick-cash-pay';
 import { useConfirm } from '@/hooks/use-confirm';
 import type { Table, Product, ProductVariant, Customer, Addon } from '@/lib/types';
 import { cartItemToOrderItem } from '@/lib/cart-order-item';
@@ -217,6 +219,8 @@ export default function OrdersPage() {
     setTablesRequired,
     autoPrintBill,
     autoPrintKot,
+    autoPrefillCash,
+    quickReturnAfterPayment,
     kotPrintingEnabled,
     setAutoPrintKot,
     setKotPrintingEnabled,
@@ -227,6 +231,7 @@ export default function OrdersPage() {
   const tPos = useTranslations('pos');
   const tCommon = useTranslations('common');
   const tNav = useTranslations('nav');
+  const tExpenses = useTranslations('expenses');
   const tWhatsappSend = useTranslations('whatsapp.send');
 
   // sendBillViaFlo (shared with PaymentModal) takes a translator callback;
@@ -314,6 +319,7 @@ export default function OrdersPage() {
 
   // Print states
   const [generatingBill, setGeneratingBill] = useState<number | null>(null);
+  const [quickPayingOrderId, setQuickPayingOrderId] = useState<number | null>(null);
   const [printingBillId, setPrintingBillId] = useState<number | null>(null);
   const [printingSlipOrderId, setPrintingSlipOrderId] = useState<number | null>(null);
   const [sendingWaOrderId, setSendingWaOrderId] = useState<number | null>(null);
@@ -1105,11 +1111,7 @@ export default function OrdersPage() {
       .then(([kotEnabledRes, autoKotRes]) => {
         const enabled = kotEnabledRes.data?.setting?.value !== 'false';
         const autoSetting = autoKotRes.data?.setting;
-        const auto =
-          autoSetting?.updated_at != null &&
-          (autoSetting.value === 'true' || autoSetting.value === 'false')
-            ? autoSetting.value === 'true'
-            : false;
+        const auto = autoSetting?.value !== 'false';
         if (cancelled || currentTenantKeyRef.current !== currentTenantKey) return null;
         setKotPrintingEnabled?.(enabled);
         setAutoPrintKot?.(auto);
@@ -1382,10 +1384,12 @@ export default function OrdersPage() {
     setPaymentBill(billToPay);
   };
 
-  const handlePaymentComplete = async () => {
-    const bill = paymentBill; // capture before clearing state
+  const handlePaymentComplete = async (overrideBill?: Bill) => {
+    const bill = overrideBill ?? paymentBill; // capture before clearing state
     const paidOrderId = bill?.order_id != null ? Number(bill.order_id) : null;
-    setPaymentBill(null);
+    if (!overrideBill) {
+      setPaymentBill(null);
+    }
     invalidateInFlightOrderReads(paidOrderId);
     if (bill && paidOrderId !== null && Number.isFinite(paidOrderId)) {
       syncOrderBillInState(paidOrderId, {
@@ -1469,6 +1473,89 @@ export default function OrdersPage() {
           `${tPos('saleCompletePrintFailed')} ${tPos('saleCompleteReprintNextStep')} ${formatReceiptErrorToast(msg, tOrders('receiptPrintFailedHint'), extractPrintErrorToastOptions(err))}`,
         );
       }
+    }
+  };
+
+  const canQuickCashPay =
+    tenantCan(currentTenant, 'payments.take') && tenantCan(currentTenant, 'bills.generate');
+
+  const handleQuickCashPay = async (order: Order) => {
+    if (quickPayingOrderId !== null || generatingBill !== null || !canQuickCashPay) return;
+    setQuickPayingOrderId(order.id);
+    const tenantAtStart = currentTenant?.id ?? null;
+    try {
+      const result = await quickPayExistingOrderWithCash({
+        orderId: order.id,
+        existingBill: order.bill,
+        customerId: order.customer_id,
+      });
+      if ((useAuthStore.getState().currentTenant?.id ?? null) !== tenantAtStart) return;
+
+      if (result.ok) {
+        const settledBill: Bill = { ...result.bill, order: result.bill.order ?? order };
+        const earned = result.loyaltyPointsEarned;
+        const customerSnapshot = order.customer?.phone ? order.customer : null;
+        const tenantSnapshot = {
+          business_name: currentTenant?.business_name || tCommon('businessNameFallback'),
+          currency: currentTenant?.currency || '',
+          country: currentTenant?.country || '',
+        };
+        showQuickPaymentSuccessToast({
+          title:
+            earned > 0
+              ? tPos('paymentRecordedWithPoints', { points: earned })
+              : tPos('paymentRecorded'),
+          totalFormatted: fmt(Number(settledBill.total) || 0),
+          printLabel: tPos('quickPaymentPrint'),
+          onPrint: async () => {
+            await handlePrint(settledBill.id, {
+              fallbackBill: settledBill,
+              reservedWindow: reservePrintWindowForModal(),
+            });
+          },
+          whatsappLabel: customerSnapshot?.phone ? tPos('quickPaymentWhatsapp') : undefined,
+          onShareWhatsApp: customerSnapshot?.phone
+            ? async () => {
+                if (isWhatsAppReady) {
+                  await handleSendViaFlo({ ...order, bill: settledBill });
+                } else {
+                  const opened = await shareBillViaWhatsApp(
+                    settledBill,
+                    {
+                      phone: customerSnapshot.phone!,
+                      country_code: customerSnapshot.country_code,
+                    },
+                    tenantSnapshot,
+                    { pointsEarned: earned },
+                    locale,
+                  );
+                  if (!opened) toast.error(tOrders('whatsappFailed'));
+                }
+              }
+            : undefined,
+          closeLabel: tPos('close'),
+        });
+        await handlePaymentComplete(settledBill);
+        return;
+      }
+
+      if (result.fallbackToModal && result.bill) {
+        syncOrderBillInState(order.id, result.bill);
+        const msg =
+          result.displayCode === 'kitchen_undelivered'
+            ? tPos('kitchenDeliveryOverridePrompt')
+            : result.displayCode === 'cash_session_required'
+              ? tExpenses('cashSessionClosed')
+              : tPos('paymentValidationRejected');
+        toast.error(msg);
+        setPaymentBill({ ...result.bill, order });
+        return;
+      }
+
+      toast.error(tPos('paymentFailed'));
+      void fetchOrders(undefined, { refreshLoadedPages: true });
+    } finally {
+      setQuickPayingOrderId(null);
     }
   };
 
@@ -2470,6 +2557,7 @@ export default function OrdersPage() {
               isWhatsAppReady={isWhatsAppReady}
               printHistory={printHistory}
               generatingBillId={generatingBill}
+              quickPayingOrderId={quickPayingOrderId}
               printingBillId={printingBillId}
               printingSlipOrderId={printingSlipOrderId}
               sendingWaOrderId={sendingWaOrderId}
@@ -2482,6 +2570,7 @@ export default function OrdersPage() {
               linkCustomerResults={linkCustomerResults}
               linkingCustomer={linkingCustomer}
               onCheckout={handleCheckout}
+              onQuickCashPay={canQuickCashPay ? handleQuickCashPay : undefined}
               onPayBill={handlePayBill}
               onAddItems={openAddItemsModal}
               onRefund={(ord, bills) => setRefundModal({ order: ord, bills })}
@@ -2560,6 +2649,7 @@ export default function OrdersPage() {
               isWhatsAppReady={isWhatsAppReady}
               printHistory={printHistory}
               generatingBillId={generatingBill}
+              quickPayingOrderId={quickPayingOrderId}
               printingBillId={printingBillId}
               onPrintDeliverySlip={handlePrintDeliverySlip}
               printingSlipOrderId={printingSlipOrderId}
@@ -2571,6 +2661,7 @@ export default function OrdersPage() {
               linkCustomerResults={linkCustomerResults}
               linkingCustomer={linkingCustomer}
               onCheckout={handleCheckout}
+              onQuickCashPay={canQuickCashPay ? handleQuickCashPay : undefined}
               onAddItems={openAddItemsModal}
               onRefund={(ord, bills) => setRefundModal({ order: ord, bills })}
               onConvertToTakeaway={handleConvertToTakeaway}
@@ -2641,8 +2732,10 @@ export default function OrdersPage() {
             await handlePrint(b.id, { fallbackBill: b, reservedWindow });
           }}
           reservePrintWindow={reservePrintWindowForModal}
+          autoPrefillCash={autoPrefillCash}
+          quickReturnAfterPayment={quickReturnAfterPayment}
           onClose={() => setPaymentBill(null)}
-          onPaid={handlePaymentComplete}
+          onPaid={() => void handlePaymentComplete()}
           onBillUpdate={(updated) => setPaymentBill(updated)}
           onSplit={(departingBill) => {
             fetchOrders(undefined, { refreshLoadedPages: true });

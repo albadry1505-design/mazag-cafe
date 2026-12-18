@@ -42,6 +42,7 @@ import { computeTaxPackUpdates, fetchRemoteTaxPackCatalog } from './tax-packs/ca
 import { startServer, stopServer, getLocalIP, isServerRunning, getServerPort } from './server';
 import { cloudSync } from './services/cloud-sync';
 import { supabaseSync } from './services/supabase-sync';
+import { telegramAlerts } from './services/telegram';
 import { isOfflineMode, onOfflineModeEnabled } from './services/offline-mode';
 import { telemetry } from './services/telemetry';
 import { capturePostHogException, startPostHog, stopPostHog } from './services/posthog';
@@ -1099,6 +1100,7 @@ function registerPowerMonitorRecovery(): void {
     console.log('[Window] System resumed from sleep, forcing repaint');
     handleWhatsAppSystemResume();
     void triggerScheduledOrderSweep('resume');
+    telegramAlerts.triggerFlush();
     // Allow display pipeline to wake before nudging.
     setTimeout(() => {
       if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isVisible()) return;
@@ -1626,6 +1628,7 @@ async function initialize(): Promise<void> {
 
       cloudSync.start();
       supabaseSync.start();
+      telegramAlerts.start();
       telemetry.start();
       startPostHog();
       googleDrive.start();
@@ -1956,6 +1959,7 @@ const cleanupCoordinator = createShutdownCoordinator(
     { name: 'KDS server', run: () => stopKdsServer(), blocksDatabase: true },
     { name: 'cloud sync', run: () => cloudSync.shutdown(), blocksDatabase: true },
     { name: 'supabase sync', run: () => supabaseSync.shutdown(), blocksDatabase: true },
+    { name: 'telegram alerts', run: () => telegramAlerts.shutdown(), blocksDatabase: true },
     { name: 'telemetry', run: () => telemetry.stop(), blocksDatabase: true },
     { name: 'posthog', run: () => stopPostHog(), blocksDatabase: true },
     { name: 'Google Drive', run: () => googleDrive.stop(), blocksDatabase: true },

@@ -390,20 +390,14 @@ class PrinterService {
     return typeof window === 'undefined' ? null : window.open('', '_blank');
   }
 
-  async printViaBrowser(
+  private writeHtmlToPrintDocument(
+    targetDoc: Document,
     htmlContent: string,
     paperWidth: 58 | 80,
-    reservedWindow?: Window | null,
-  ): Promise<void> {
-    const printWindow =
-      reservedWindow === undefined ? this.reserveBrowserPrintWindow() : reservedWindow;
-    if (!printWindow) {
-      throw new Error('Please allow popups to print');
-    }
-
+  ): void {
     const mmWidth = paperWidth === 58 ? '58mm' : '80mm';
 
-    const style = printWindow.document.createElement('style');
+    const style = targetDoc.createElement('style');
     style.textContent = `
       @page { size: ${mmWidth} auto; margin: 0; }
       * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -431,7 +425,7 @@ class PrinterService {
         @page { size: ${mmWidth} auto; margin: 0; }
       }
     `;
-    printWindow.document.head.appendChild(style);
+    targetDoc.head.appendChild(style);
 
     // Parse receipt markup and strip executable/script nodes before printing.
     const parsed = new DOMParser().parseFromString(htmlContent, 'text/html');
@@ -451,18 +445,74 @@ class PrinterService {
         }
       }
     });
-    printWindow.document.body.replaceChildren(
-      ...Array.from(parsed.body.childNodes).map((node) =>
-        printWindow.document.importNode(node, true),
-      ),
+    targetDoc.body.replaceChildren(
+      ...Array.from(parsed.body.childNodes).map((node) => targetDoc.importNode(node, true)),
     );
-    printWindow.document.close();
-    const closeWindow = () => {
-      if (!printWindow.closed) printWindow.close();
-    };
-    printWindow.addEventListener?.('afterprint', closeWindow);
-    printWindow.print();
-    setTimeout(closeWindow, 60_000);
+    targetDoc.close();
+  }
+
+  async printViaBrowser(
+    htmlContent: string,
+    paperWidth: 58 | 80,
+    reservedWindow?: Window | null,
+  ): Promise<void> {
+    const printWindow =
+      reservedWindow === undefined ? this.reserveBrowserPrintWindow() : reservedWindow;
+    if (printWindow) {
+      this.writeHtmlToPrintDocument(printWindow.document, htmlContent, paperWidth);
+      const closeWindow = () => {
+        if (!printWindow.closed) printWindow.close();
+      };
+      printWindow.addEventListener?.('afterprint', closeWindow);
+      await new Promise<void>((resolve) => {
+        setTimeout(() => {
+          if (!printWindow.closed) {
+            printWindow.focus?.();
+            printWindow.print();
+            setTimeout(closeWindow, 60_000);
+          }
+          resolve();
+        }, 50);
+      });
+      return;
+    }
+
+    if (reservedWindow === undefined && typeof document !== 'undefined' && document.body) {
+      const iframe = document.createElement('iframe');
+      iframe.style.position = 'fixed';
+      iframe.style.right = '0';
+      iframe.style.bottom = '0';
+      iframe.style.width = '0';
+      iframe.style.height = '0';
+      iframe.style.border = '0';
+      iframe.style.visibility = 'hidden';
+      document.body.appendChild(iframe);
+      const iframeWin = iframe.contentWindow;
+      const iframeDoc = iframe.contentDocument || iframeWin?.document;
+      if (iframeWin && iframeDoc) {
+        iframeDoc.open();
+        iframeDoc.write('<!doctype html><html><head></head><body></body></html>');
+        this.writeHtmlToPrintDocument(iframeDoc, htmlContent, paperWidth);
+        const cleanupIframe = () => {
+          iframe.remove();
+        };
+        iframeWin.addEventListener?.('afterprint', cleanupIframe);
+        await new Promise<void>((resolve) => {
+          setTimeout(() => {
+            if (iframe.isConnected) {
+              iframeWin.focus?.();
+              iframeWin.print();
+              setTimeout(cleanupIframe, 60_000);
+            }
+            resolve();
+          }, 50);
+        });
+        return;
+      }
+      iframe.remove();
+    }
+
+    throw new Error('Please allow popups to print');
   }
 
   private setStatus(status: PrinterStatus, info?: PrinterInfo): void {

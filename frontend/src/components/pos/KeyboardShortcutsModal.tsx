@@ -25,6 +25,7 @@ export default function KeyboardShortcutsModal({ open, onClose }: Props) {
       category: t('shortcutCategoryCashier'),
       items: [
         { keys: ['Space'], description: t('spaceTenderShortcut') },
+        { keys: ['F9'], description: t('quickCashShortcut') },
         { keys: ['F4', 'Alt + 4'], description: t('checkout') },
         { keys: ['F2', 'Alt + 2'], description: tNav('tables') },
         { keys: ['F8'], description: t('hold') },

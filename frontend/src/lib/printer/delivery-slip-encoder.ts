@@ -99,7 +99,7 @@ export function buildDeliverySlipBytes(
   opts: DeliverySlipWebUsbOptions = {},
   warnings: PrintWarning[] = [],
 ): Uint8Array {
-  const { paperWidth = 58, language = 'en', timezone, arabicShaping = false } = opts;
+  const { paperWidth = 58, language = 'ar', timezone, arabicShaping = false } = opts;
   const textSize = normalizePrinterTextSize(opts.capabilities?.textSize);
   const physicalCols = opts.columns ?? CHARS[paperWidth];
   const cols = layoutColumnsForTextSize(physicalCols, textSize);

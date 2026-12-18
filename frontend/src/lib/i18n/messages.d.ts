@@ -1,7 +1,7 @@
-import type en from './messages/en.json';
+import type ar from './messages/ar.json';
 import type { Locale } from './languages';
 
-type Messages = typeof en;
+type Messages = typeof ar;
 
 declare module 'use-intl' {
   interface AppConfig {

@@ -220,6 +220,7 @@ console.log('Testing usePosKeyboardShortcuts keydown behavior...');
 
     let dismissCalls = 0;
     let tenderCalls = 0;
+    let quickCashCalls = 0;
     let incrementCalls = 0;
     let decrementCalls = 0;
     let focusSearchCalls = 0;
@@ -230,6 +231,9 @@ console.log('Testing usePosKeyboardShortcuts keydown behavior...');
       },
       onTender: () => {
         tenderCalls += 1;
+      },
+      onQuickCashPay: () => {
+        quickCashCalls += 1;
       },
       onDismissModalOrBlur: () => {
         dismissCalls += 1;
@@ -289,6 +293,34 @@ console.log('Testing usePosKeyboardShortcuts keydown behavior...');
       'deliberate Space on canvas prevents default',
     );
     assert.strictEqual(tenderCalls, 1, 'deliberate non-repeat Space calls onTender once');
+
+    // 2b. F9 triggers onQuickCashPay only when cartItemCount > 0, no modal open, non-repeat, and not typing
+    const repeatF9 = dispatchKey({ key: 'F9', code: 'F9', repeat: true });
+    assert.strictEqual(repeatF9.defaultPrevented, true, 'repeat F9 prevents default');
+    assert.strictEqual(quickCashCalls, 0, 'repeat F9 must NOT call onQuickCashPay');
+
+    const deliberateF9 = dispatchKey({ key: 'F9', code: 'F9', repeat: false });
+    assert.strictEqual(deliberateF9.defaultPrevented, true, 'deliberate F9 prevents default');
+    assert.strictEqual(quickCashCalls, 1, 'deliberate F9 calls onQuickCashPay once');
+
+    const inputF9 = dispatchKey({
+      key: 'F9',
+      code: 'F9',
+      repeat: false,
+      target: new FakeHTMLElement('INPUT'),
+    });
+    assert.strictEqual(inputF9.defaultPrevented, false, 'F9 in INPUT does not preventDefault');
+    assert.strictEqual(quickCashCalls, 1, 'F9 in INPUT does not call onQuickCashPay');
+
+    runHook(handlers, { ...options, cartItemCount: 0 });
+    dispatchKey({ key: 'F9', code: 'F9', repeat: false });
+    assert.strictEqual(quickCashCalls, 1, 'F9 with empty cart does not call onQuickCashPay');
+
+    runHook(handlers, { ...options, anyModalOpen: true });
+    dispatchKey({ key: 'F9', code: 'F9', repeat: false });
+    assert.strictEqual(quickCashCalls, 1, 'F9 with modal open does not call onQuickCashPay');
+
+    runHook(handlers, options);
 
     // 3. Space on a button or [role="button"] does not call onTender or prevent default
     const buttonSpace = dispatchKey({

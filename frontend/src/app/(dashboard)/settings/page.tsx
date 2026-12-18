@@ -22,6 +22,7 @@ import { POS_CATEGORY_SORTS, POS_ITEM_SORTS } from '@/lib/pos-sort';
 import { CustomerDisplayCard } from '@/components/settings/CustomerDisplayCard';
 import { SecureNetworkCard } from '@/components/settings/SecureNetworkCard';
 import { SupabaseSyncCard } from '@/components/settings/SupabaseSyncCard';
+import { TelegramAlertsCard } from '@/components/settings/TelegramAlertsCard';
 import type {
   KotLanguagePolicy,
   PrimaryLanguageSelection,
@@ -4703,6 +4704,14 @@ export default function SettingsPage() {
               active={activeTab}
               onClick={handleSettingsTabChange}
             />
+            {isAdmin && (
+              <SettingsNavItem
+                label={t('tabTelegram')}
+                value="telegram"
+                active={activeTab}
+                onClick={handleSettingsTabChange}
+              />
+            )}
             {canManageQrMenu && (
               <SettingsNavItem
                 label={t('tabQrMenu')}
@@ -5163,6 +5172,54 @@ export default function SettingsPage() {
                         posSettings.setEnforcePhoneLength(v);
                         toast.success(
                           v ? t('enforcePhoneLengthEnabled') : t('enforcePhoneLengthDisabled'),
+                          { id: 'pos-local' },
+                        );
+                      }}
+                    />
+                  </div>
+                  <div
+                    data-setting-section="pos-auto-prefill-cash"
+                    className="flex items-center justify-between gap-4 pt-2 border-t border-border rounded-lg"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <p className="font-medium text-foreground">{t('autoPrefillCash')}</p>
+                      <p className="text-sm text-muted-foreground">{t('autoPrefillCashHint')}</p>
+                    </div>
+                    <Toggle
+                      value={posSettings.autoPrefillCash}
+                      label={t('autoPrefillCash')}
+                      disabled={!isAdmin}
+                      onChange={(v) => {
+                        if (!isAdmin) return;
+                        posSettings.setAutoPrefillCash(v);
+                        toast.success(
+                          v ? t('autoPrefillCashEnabled') : t('autoPrefillCashDisabled'),
+                          { id: 'pos-local' },
+                        );
+                      }}
+                    />
+                  </div>
+                  <div
+                    data-setting-section="pos-quick-return-after-payment"
+                    className="flex items-center justify-between gap-4 pt-2 border-t border-border rounded-lg"
+                  >
+                    <div className="flex-1 min-w-0">
+                      <p className="font-medium text-foreground">{t('quickReturnAfterPayment')}</p>
+                      <p className="text-sm text-muted-foreground">
+                        {t('quickReturnAfterPaymentHint')}
+                      </p>
+                    </div>
+                    <Toggle
+                      value={posSettings.quickReturnAfterPayment}
+                      label={t('quickReturnAfterPayment')}
+                      disabled={!isAdmin}
+                      onChange={(v) => {
+                        if (!isAdmin) return;
+                        posSettings.setQuickReturnAfterPayment(v);
+                        toast.success(
+                          v
+                            ? t('quickReturnAfterPaymentEnabled')
+                            : t('quickReturnAfterPaymentDisabled'),
                           { id: 'pos-local' },
                         );
                       }}
@@ -7003,6 +7060,19 @@ export default function SettingsPage() {
                 </div>
               )}
             </SettingsTabShell>
+          </TabsContent>
+
+          <TabsContent value="telegram">
+            {isAdmin ? (
+              <SettingsTabShell title={t('tabTelegram')}>
+                <TelegramAlertsCard canManage={isAdmin} />
+              </SettingsTabShell>
+            ) : (
+              <div className="flex flex-col items-center justify-center py-24 text-center">
+                <h1 className="text-xl font-bold text-foreground mb-2">{t('tabTelegram')}</h1>
+                <p className="text-muted-foreground">{t('noAccessTelegram')}</p>
+              </div>
+            )}
           </TabsContent>
 
           <TabsContent value="mobile-access">

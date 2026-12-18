@@ -3,6 +3,7 @@ import { useEffect, useRef } from 'react';
 export interface PosKeyboardShortcutHandlers {
   onFocusSearch: () => void;
   onTender: () => void;
+  onQuickCashPay?: () => void;
   onToggleTables?: () => void;
   onOpenCheckout?: () => void;
   onOpenCashMovement?: () => void;
@@ -169,6 +170,16 @@ export function usePosKeyboardShortcuts(
       if (isPlainKey && e.key === 'F8') {
         e.preventDefault();
         handlersRef.current.onHoldOrder?.();
+        return;
+      }
+
+      // Quick Cash Pay: F9
+      if (isPlainKey && e.key === 'F9') {
+        if (itemCount > 0) {
+          e.preventDefault();
+          if (e.repeat) return;
+          handlersRef.current.onQuickCashPay?.();
+        }
         return;
       }
 

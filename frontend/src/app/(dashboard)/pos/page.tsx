@@ -8,12 +8,14 @@ import { getSessionBoundaryEpoch } from '@/store/session-events';
 import { useCartStore } from '@/store/cart';
 import { useHeldOrdersStore } from '@/store/held-orders';
 import { isPrepaidBilling, normalizeServiceModel, usePosSettingsStore } from '@/store/pos-settings';
+import { usePosCategoriesStore } from '@/store/pos-categories';
 import { useSidebar } from '@/components/ui/sidebar';
 import toast from 'react-hot-toast';
 import { ShoppingCart, X } from 'lucide-react';
 import type {
   Addon,
   Category,
+  Customer,
   Product,
   ProductVariant,
   Table,
@@ -27,22 +29,15 @@ import { Drawer, DrawerContent, DrawerTrigger } from '@/components/ui/drawer';
 
 import ProductGrid from '@/components/pos/ProductGrid';
 import CartPanel from '@/components/pos/CartPanel';
-import AddonModal from '@/components/pos/AddonModal';
 import CustomerSearch from '@/components/pos/CustomerSearch';
-import TablePickerModal from '@/components/pos/TablePickerModal';
-import TableCheckoutModal from '@/components/pos/TableCheckoutModal';
-import PaymentModal from '@/components/pos/PaymentModal';
-import PrepaidCheckoutModal, {
-  type PrepaidPayment,
-  type PrepaidDiscount,
+import type {
+  PrepaidPayment,
+  PrepaidDiscount,
 } from '@/components/pos/PrepaidCheckoutModal';
 import PosTopbar from '@/components/pos/PosTopbar';
-import ScheduledOrdersDrawer from '@/components/pos/ScheduledOrdersDrawer';
-import { PaymentQueueDrawer } from '@/components/pos/PaymentQueueDrawer';
 import { PaymentTicketConfirmationModal } from '@/components/pos/PaymentTicketConfirmationModal';
 import type { Counter } from '@/lib/types';
 import { canPayScheduledOrder, isPayableBill } from '@/lib/order-payment-state';
-import RefundModal from '@/components/orders/RefundModal';
 import { formatScheduledInstantForDisplay, parseScheduledForInput } from '@/lib/scheduled-time';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
@@ -60,9 +55,13 @@ import { formatKotErrorToast, formatReceiptErrorToast } from '@/lib/printer/warn
 import { AI_HELP_PROVIDERS, copyPrinterDiagnostic } from '@/lib/printer/ai-help';
 import { useBarcodeScanner } from '@/hooks/useBarcodeScanner';
 import { usePosKeyboardShortcuts } from '@/hooks/usePosKeyboardShortcuts';
-import KeyboardShortcutsModal from '@/components/pos/KeyboardShortcutsModal';
 import { dispatchQuickSearchRequest } from '@/lib/quick-search';
-import { useTranslations } from 'use-intl';
+import { useTranslations, useLocale } from 'use-intl';
+import { showQuickPaymentSuccessToast } from '@/components/pos/QuickPaymentToast';
+import { showOrderPlacedToast } from '@/components/pos/OrderPlacedToast';
+import { quickPayExistingOrderWithCash } from '@/lib/quick-cash-pay';
+import { useWhatsAppReady } from '@/hooks/useWhatsAppReady';
+import { sendBillViaFlo, shareBillViaWhatsApp } from '@/lib/whatsapp-share';
 import { Ltr } from '@/components/layout/Ltr';
 import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { useSupportTicketStatus } from '@/hooks/useSupportTicketStatus';
@@ -73,7 +72,12 @@ import {
 } from '@/lib/api';
 import { getCurrencySymbol, getCountryByCode } from '@/lib/countries';
 import { resolveScannedProduct } from '@/lib/scale-barcode';
-import { productNeedsCustomizer, scannedVariantNeedsCustomizer } from '@/lib/product-variants';
+import {
+  activeVariants,
+  productNeedsCustomizer,
+  scannedVariantNeedsCustomizer,
+  selectDefaultVariant,
+} from '@/lib/product-variants';
 import { fractionalQuantityStep, roundToQuantityPrecision } from '@/lib/utils';
 import {
   buildAppendItemsFingerprint,
@@ -119,9 +123,31 @@ import {
   type SupportErrorContextSnapshot,
 } from '@/lib/operation-failure';
 
-// Loaded on demand: the menu printer pulls the thermal print kernel in, which the
-// POS has no use for until the merchant opens the dialog.
+// Loaded on demand: heavy POS modals and drawers are deferred until opened so
+// the cashier screen boots faster and uses less memory during peak hours.
 const PrintMenuModal = dynamic(() => import('@/components/products/PrintMenuModal'), {
+  ssr: false,
+});
+const AddonModal = dynamic(() => import('@/components/pos/AddonModal'), { ssr: false });
+const TablePickerModal = dynamic(() => import('@/components/pos/TablePickerModal'), {
+  ssr: false,
+});
+const TableCheckoutModal = dynamic(() => import('@/components/pos/TableCheckoutModal'), {
+  ssr: false,
+});
+const PaymentModal = dynamic(() => import('@/components/pos/PaymentModal'), { ssr: false });
+const PrepaidCheckoutModal = dynamic(() => import('@/components/pos/PrepaidCheckoutModal'), {
+  ssr: false,
+});
+const ScheduledOrdersDrawer = dynamic(() => import('@/components/pos/ScheduledOrdersDrawer'), {
+  ssr: false,
+});
+const PaymentQueueDrawer = dynamic(
+  () => import('@/components/pos/PaymentQueueDrawer').then((mod) => mod.PaymentQueueDrawer),
+  { ssr: false },
+);
+const RefundModal = dynamic(() => import('@/components/orders/RefundModal'), { ssr: false });
+const KeyboardShortcutsModal = dynamic(() => import('@/components/pos/KeyboardShortcutsModal'), {
   ssr: false,
 });
 
@@ -285,6 +311,8 @@ export default function POSPage() {
     customerMandatory,
     autoPrintKot,
     autoPrintBill,
+    autoPrefillCash,
+    quickReturnAfterPayment,
     billingType,
     serviceModel,
     tablesRequired,
@@ -296,14 +324,34 @@ export default function POSPage() {
     setAutoPrintKot,
     setPrinterUseUnicode,
     setPrinterArabicShaping,
+    rushMode,
+    setRushMode,
   } = usePosSettingsStore();
-  const { open: leftSidebarOpen } = useSidebar();
+  const { open: leftSidebarOpen, setOpen: setLeftSidebarOpen } = useSidebar();
+  const handleToggleRushMode = useCallback(() => {
+    const next = !rushMode;
+    setRushMode(next);
+    if (next) setLeftSidebarOpen(false);
+  }, [rushMode, setRushMode, setLeftSidebarOpen]);
   const t = useTranslations('pos');
   const tSettings = useTranslations('settings');
   const tExpenses = useTranslations('expenses');
   const tCommon = useTranslations('common');
   const tOrders = useTranslations('orders');
   const tSupport = useTranslations('support');
+  const tWhatsappSend = useTranslations('whatsapp.send');
+  const locale = useLocale();
+  const isWhatsAppReady = useWhatsAppReady();
+  const whatsappSendT = (key: string): string =>
+    tWhatsappSend(
+      key.replace(/^whatsapp\.send\./, '') as
+        | 'success'
+        | 'failed'
+        | 'error.notConnected'
+        | 'error.notOnWhatsapp'
+        | 'error.blocked'
+        | 'error.rateLimited',
+    );
   const currencyFmt = useFormatCurrency();
   const { confirm, ConfirmDialog, isConfirmOpen } = useConfirm();
   const cashDrawer = useCashDrawerMovements();
@@ -316,7 +364,27 @@ export default function POSPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [tables, setTables] = useState<Table[]>([]);
-  const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
+  const selectedCategory = usePosCategoriesStore((s) => s.selectedCategory);
+  const setSelectedCategory = usePosCategoriesStore((s) => s.setSelectedCategory);
+  const setStoreCategories = usePosCategoriesStore((s) => s.setCategories);
+  const setStoreCategorySort = usePosCategoriesStore((s) => s.setCategorySort);
+  const setSidebarView = usePosCategoriesStore((s) => s.setSidebarView);
+  const resetCategoriesStore = usePosCategoriesStore((s) => s.reset);
+
+  useEffect(() => {
+    setSidebarView('categories');
+    return () => {
+      resetCategoriesStore();
+    };
+  }, [setSidebarView, resetCategoriesStore]);
+
+  useEffect(() => {
+    setStoreCategories(categories);
+  }, [categories, setStoreCategories]);
+
+  useEffect(() => {
+    setStoreCategorySort(categorySort);
+  }, [categorySort, setStoreCategorySort]);
   const [search, setSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
@@ -332,6 +400,7 @@ export default function POSPage() {
   const [addonInitialVariant, setAddonInitialVariant] = useState<ProductVariant | null>(null);
   const [editingCartItem, setEditingCartItem] = useState<CartItem | null>(null);
   const [checkoutTable, setCheckoutTable] = useState<Table | null>(null);
+  const [quickPayingTable, setQuickPayingTable] = useState(false);
   const [paymentBill, setPaymentBill] = useState<Bill | null>(null);
   const [checkoutOverridePin, setCheckoutOverridePin] = useState<string | undefined>();
   const [showCustomerPrompt, setShowCustomerPrompt] = useState(false);
@@ -1259,7 +1328,33 @@ export default function POSPage() {
   const billingIsPrepaid = isPrepaidBilling(billingType, serviceModel, cart.orderType);
   const shouldTakePaymentNow = billingIsPrepaid;
 
-  const printKotIfEnabled = async (order: Order, originContext?: SupportErrorContextSnapshot) => {
+  const enrichOrderForKot = (
+    order: Order,
+    fallbackTable?: Table | null,
+    fallbackCustomer?: Customer | null,
+  ): Order => {
+    const resolvedTable =
+      order.table ??
+      fallbackTable ??
+      (order.table_id != null
+        ? tables.find((tbl) => String(tbl.id) === String(order.table_id))
+        : undefined);
+    const resolvedCustomer = order.customer ?? fallbackCustomer ?? undefined;
+    if ((!resolvedTable || order.table) && (!resolvedCustomer || order.customer)) {
+      return order;
+    }
+    return {
+      ...order,
+      ...(resolvedTable && !order.table ? { table: resolvedTable } : {}),
+      ...(resolvedCustomer && !order.customer ? { customer: resolvedCustomer } : {}),
+    };
+  };
+
+  const printKotIfEnabled = async (
+    order: Order,
+    originContext?: SupportErrorContextSnapshot,
+    force = false,
+  ) => {
     const origin = originContext || readLiveSupportContext();
     if (order.release_status && order.release_status !== 'released') return;
     if (!checkSessionCurrent(origin)) {
@@ -1267,7 +1362,7 @@ export default function POSPage() {
     }
     // Master kot_printing_enabled check gates both manual and automatic prints.
     if (!kotPrintingEnabled) return;
-    if (!autoPrintKot) return;
+    if (!force && !autoPrintKot) return;
 
     try {
       const printWarnings = await printKot(order, order.items ? { items: order.items } : undefined);
@@ -1320,6 +1415,23 @@ export default function POSPage() {
         ),
       );
     }
+  };
+
+  const notifyOrderPlacedWithBarPrint = (
+    message: string,
+    order: Order,
+    originContext?: SupportErrorContextSnapshot,
+  ) => {
+    if (kotPrintingEnabled && (!order.release_status || order.release_status === 'released')) {
+      showOrderPlacedToast({
+        message,
+        printLabel: t('printBarSlip'),
+        closeLabel: tCommon('close'),
+        onPrint: () => printKotIfEnabled(order, originContext, true),
+      });
+      return;
+    }
+    toast.success(message);
   };
 
   useEffect(() => {
@@ -1659,10 +1771,7 @@ export default function POSPage() {
           .get('/settings/auto_print_kot')
           .then((res) => {
             const setting = res.data.setting;
-            if (
-              setting?.updated_at != null &&
-              (setting.value === 'true' || setting.value === 'false')
-            ) {
+            if (setting?.value === 'true' || setting?.value === 'false') {
               setAutoPrintKot(setting.value === 'true');
             }
           })
@@ -1969,14 +2078,39 @@ export default function POSPage() {
     [t],
   );
 
+  const handleCustomizeProduct = useCallback((product: Product, quantity = 1) => {
+    setAddonInitialQuantity(quantity);
+    setAddonInitialVariant(null);
+    setAddonProduct(product);
+  }, []);
+
   const handleProductClick = (product: Product, quantity = 1) => {
     if (!productNeedsCustomizer(product)) {
       cart.addItem(product, quantity);
       return;
     }
-    setAddonInitialQuantity(quantity);
-    setAddonInitialVariant(null);
-    setAddonProduct(product);
+    if (rushMode && fractionalQuantityStep(product) === null) {
+      const hasRequiredAddonGroup = (product.addon_groups || []).some((group) => {
+        if (group.is_active === false) return false;
+        const requiredMin = group.is_required
+          ? Math.max(1, group.min_selection || 1)
+          : group.min_selection || 0;
+        return requiredMin > 0;
+      });
+      if (!hasRequiredAddonGroup) {
+        const variants = activeVariants(product.variants);
+        if (variants.length === 0) {
+          cart.addItem(product, quantity);
+          return;
+        }
+        const defaultVariant = selectDefaultVariant(variants);
+        if (defaultVariant) {
+          cart.addItem(product, quantity, [], '', defaultVariant);
+          return;
+        }
+      }
+    }
+    handleCustomizeProduct(product, quantity);
   };
 
   const handleScannedVariant = (product: Product, variant: ProductVariant, quantity = 1) => {
@@ -2194,6 +2328,12 @@ export default function POSPage() {
     let failureStage = 'submission';
     let failureCorrelationId: string | null = null;
     let attemptedScheduledFor: string | undefined;
+    const selectedTableForKot = cart.tableId
+      ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
+      : undefined;
+    const selectedCustomerForKot = cart.customer;
+    const pendingTableForKot = pendingOrder?.table;
+    const pendingCustomerForKot = pendingOrder?.customer;
     try {
       let orderForKot: Order;
       let postpaidOperationId: string | null = null;
@@ -2257,15 +2397,22 @@ export default function POSPage() {
           }
           return;
         }
-        toast.success(t('itemsAddedToOrder', { number: pendingOrder.order_number }));
         const updatedOrder = data.order as Order;
         const existingItemIds = new Set((pendingOrder.items || []).map((item) => Number(item.id)));
         const appendedItems =
           Array.isArray(data.added_items) && data.added_items.length > 0
             ? data.added_items
             : (updatedOrder.items || []).filter((item) => !existingItemIds.has(Number(item.id)));
-        orderForKot =
-          appendedItems.length > 0 ? { ...updatedOrder, items: appendedItems } : updatedOrder;
+        orderForKot = enrichOrderForKot(
+          appendedItems.length > 0 ? { ...updatedOrder, items: appendedItems } : updatedOrder,
+          selectedTableForKot ?? pendingTableForKot,
+          selectedCustomerForKot ?? pendingCustomerForKot,
+        );
+        notifyOrderPlacedWithBarPrint(
+          t('itemsAddedToOrder', { number: pendingOrder.order_number }),
+          orderForKot,
+          originContext,
+        );
         if (!clearAppendAttempt(storage, itemAttempt)) {
           if (itemAttempt.operationId)
             void captureClientOperationFailure({
@@ -2446,6 +2593,11 @@ export default function POSPage() {
           }
           return;
         }
+        orderForKot = enrichOrderForKot(
+          data.order as Order,
+          selectedTableForKot ?? pendingTableForKot,
+          selectedCustomerForKot ?? pendingCustomerForKot,
+        );
         if (data.order.release_status === 'scheduled' && data.order.scheduled_for) {
           toast.success(
             t('scheduledOrderPlaced', {
@@ -2457,9 +2609,12 @@ export default function POSPage() {
             }),
           );
         } else {
-          toast.success(t('orderPlaced', { number: data.order.order_number }));
+          notifyOrderPlacedWithBarPrint(
+            t('orderPlaced', { number: data.order.order_number }),
+            orderForKot,
+            originContext,
+          );
         }
-        orderForKot = data.order as Order;
       }
 
       if (cart.tableId) {
@@ -2541,7 +2696,14 @@ export default function POSPage() {
       void refreshScheduledOrders();
 
       if (!isSessionCurrent()) return;
-      await printKotIfEnabled(orderForKot, originContext);
+      await printKotIfEnabled(
+        enrichOrderForKot(
+          orderForKot,
+          selectedTableForKot ?? pendingTableForKot,
+          selectedCustomerForKot ?? pendingCustomerForKot,
+        ),
+        originContext,
+      );
     } catch (error) {
       if (!isSessionCurrent()) return;
       if (error instanceof OrderAttemptStorageError)
@@ -2884,6 +3046,10 @@ export default function POSPage() {
       }));
     if (walletAmount > 0) paymentLines.push({ method: 'wallet', amount: walletAmount });
     const paymentCustomerId: string | number | null = cart.customerId ?? null;
+    const selectedTableForKot = cart.tableId
+      ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
+      : undefined;
+    const selectedCustomerForKot = cart.customer;
     const receiptCustomer = cart.customer
       ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
       : null;
@@ -3326,7 +3492,9 @@ export default function POSPage() {
         pointsEarned > 0
           ? t('orderPaidWithPoints', { number: order.order_number, points: pointsEarned })
           : t('orderPaid', { number: order.order_number });
-      toast.success(successMsg);
+      if (!quickReturnAfterPayment) {
+        toast.success(successMsg);
+      }
       if (cart.tableId) {
         try {
           const deleted = await heldOrders.removeHeldOrder(
@@ -3404,7 +3572,10 @@ export default function POSPage() {
       void refreshScheduledOrders();
       if (!isSessionCurrent()) return;
 
-      await printKotIfEnabled(order, originContext);
+      await printKotIfEnabled(
+        enrichOrderForKot(order, selectedTableForKot, selectedCustomerForKot),
+        originContext,
+      );
       if (!isSessionCurrent()) return;
 
       await printBillForTenant(
@@ -3547,6 +3718,447 @@ export default function POSPage() {
         setSubmitting(false);
         activeSubmissionTokenRef.current = null;
       }
+    }
+  };
+
+  const canQuickCashPay =
+    tenantCan(currentTenant, 'payments.take') && tenantCan(currentTenant, 'bills.generate');
+
+  const showQuickToastForSettledBill = (
+    settledBill: Bill,
+    earnedPoints: number,
+    customerPhone?: { phone: string | null; country_code: string | null } | null,
+    originContext?: SupportErrorContextSnapshot,
+  ) => {
+    const tenantSnapshot = {
+      business_name: currentTenant?.business_name || tCommon('businessNameFallback'),
+      currency: currentTenant?.currency || '',
+      country: currentTenant?.country || '',
+    };
+    const title =
+      earnedPoints > 0
+        ? t('paymentRecordedWithPoints', { points: earnedPoints })
+        : t('paymentRecorded');
+    showQuickPaymentSuccessToast({
+      title,
+      totalFormatted: currencyFmt(Number(settledBill.total) || 0),
+      printLabel: t('quickPaymentPrint'),
+      onPrint: async () => {
+        const printer = usePrinterStore.getState();
+        const expectedBrowserPrint =
+          printer.printMethod === 'browser' ||
+          (printer.printMethod === 'escpos' &&
+            !printer.hardwarePrinter &&
+            !printerService.isConnected &&
+            printer.status !== 'connecting');
+        const reservedWindow = expectedBrowserPrint
+          ? printerService.reserveBrowserPrintWindow()
+          : undefined;
+        await printBillForTenant(settledBill, true, reservedWindow, originContext);
+      },
+      whatsappLabel: customerPhone?.phone ? t('quickPaymentWhatsapp') : undefined,
+      onShareWhatsApp: customerPhone?.phone
+        ? async () => {
+            if (isWhatsAppReady) {
+              await sendBillViaFlo(
+                settledBill,
+                customerPhone.phone!,
+                tenantSnapshot,
+                whatsappSendT,
+                { pointsEarned: earnedPoints },
+                locale,
+              );
+            } else {
+              const opened = await shareBillViaWhatsApp(
+                settledBill,
+                {
+                  phone: customerPhone.phone!,
+                  country_code: customerPhone.country_code || '',
+                },
+                tenantSnapshot,
+                { pointsEarned: earnedPoints },
+                locale,
+              );
+              if (!opened) toast.error(tOrders('whatsappFailed'));
+            }
+          }
+        : undefined,
+      closeLabel: t('close'),
+    });
+  };
+
+  const handleQuickCashPay = async () => {
+    if (submitting || pendingOrder || !canQuickCashPay) return;
+    if (!validateOrderPreflight()) return;
+
+    setSubmitting(true);
+    const originContext = readLiveSupportContext();
+    const originUserId = originContext.userId;
+    const submissionToken = Symbol('pos-quick-cash-pay');
+    activeSubmissionTokenRef.current = submissionToken;
+    const isSessionCurrent = () => checkSessionCurrent(originContext);
+
+    const orderItems = cart.items.map(cartItemToOrderItem);
+    const cartFingerprint = buildCurrentCartFingerprint(orderItems);
+    const selectedTableForKot = cart.tableId
+      ? tables.find((tbl) => String(tbl.id) === String(cart.tableId))
+      : undefined;
+    const selectedCustomerForKot = cart.customer;
+    const receiptCustomer = cart.customer
+      ? { phone: cart.customer.phone, country_code: cart.customer.country_code }
+      : null;
+
+    let storedAttempt: PrepaidAttempt | null;
+    try {
+      storedAttempt = readPrepaidAttempt(originUserId);
+    } catch (error) {
+      if (!(error instanceof OrderAttemptStorageError)) throw error;
+      if (isSessionCurrent()) {
+        reportOrderStorageFailure(t('processOrderFailed'), 'order.create', null, originContext);
+        setSubmitting(false);
+        activeSubmissionTokenRef.current = null;
+      }
+      return;
+    }
+
+    const existingAttempt =
+      storedAttempt &&
+      storedAttempt.userId === originUserId &&
+      doesAttemptMatchStore(storedAttempt, currentStoreId, initialStoreIdRef.current) &&
+      fingerprintsMatchAcrossScheduleToggle(storedAttempt.cartFingerprint, cartFingerprint) &&
+      storedAttempt.orderIdempotencyKey &&
+      storedAttempt.paymentIdempotencyKey
+        ? storedAttempt
+        : null;
+
+    const paymentFingerprint = JSON.stringify({
+      payments: [{ method: 'cash', amount: null }],
+      customer_id: cart.customerId ?? null,
+    });
+
+    let attempt: PrepaidAttempt = existingAttempt
+      ? {
+          ...existingAttempt,
+          paymentFingerprint,
+          paymentIdempotencyKey:
+            existingAttempt.paymentFingerprint === paymentFingerprint
+              ? existingAttempt.paymentIdempotencyKey
+              : newIdempotencyKey(),
+        }
+      : {
+          userId: originUserId || '',
+          cartFingerprint,
+          paymentFingerprint,
+          discount: null,
+          orderIdempotencyKey: newIdempotencyKey(),
+          paymentIdempotencyKey: newIdempotencyKey(),
+          operationId: createOperationReference() || undefined,
+        };
+
+    const operationId = attempt.operationId || createOperationReference();
+    if (operationId && attempt.operationId !== operationId) {
+      attempt = { ...attempt, operationId };
+    }
+    if (!savePrepaidAttempt(attempt, originUserId)) {
+      if (isSessionCurrent()) {
+        reportOrderStorageFailure(
+          t('processOrderFailed'),
+          'order.create',
+          operationId || null,
+          originContext,
+        );
+        setSubmitting(false);
+        activeSubmissionTokenRef.current = null;
+      }
+      return;
+    }
+
+    let failureOperation = 'order.create';
+    let failureStage = 'submission';
+    let committedOrder: Order | null = attempt.order || null;
+    let committedBill: Bill | null = attempt.bill || null;
+
+    try {
+      let order = committedOrder;
+      if (!order) {
+        const resolvedScheduledFor = resolveRetryScheduledFor({
+          orderType: cart.orderType,
+          scheduledOrdersEnabled,
+          cartScheduledFor: cart.scheduledFor,
+        });
+        const { data } = await api.post(
+          '/orders',
+          {
+            table_id: cart.tableId,
+            customer_id: cart.customerId,
+            type: cart.orderType,
+            guest_count: cart.guestCount,
+            special_instructions: cart.orderNotes || undefined,
+            online_platform:
+              cart.orderType === 'online' ? cart.onlinePlatform || undefined : undefined,
+            external_order_id:
+              cart.orderType === 'online' ? cart.externalOrderId || undefined : undefined,
+            delivery_address:
+              cart.orderType === 'delivery' ? cart.deliveryAddress || undefined : undefined,
+            expected_payment_method:
+              cart.orderType === 'delivery' ? cart.expectedPaymentMethod || undefined : undefined,
+            expected_payment_method_id:
+              cart.orderType === 'delivery'
+                ? (cart.expectedPaymentMethodId ?? undefined)
+                : undefined,
+            delivery_note: cart.orderType === 'delivery' ? cart.deliveryNote || undefined : undefined,
+            scheduled_for: resolvedScheduledFor,
+            waived_charge_ids: Array.from(cart.waivedChargeIds),
+            opted_in_charge_ids: Array.from(cart.optedInChargeIds),
+            items: orderItems,
+          },
+          {
+            headers: {
+              ...liveAuthHeadersFor(originContext),
+              'Idempotency-Key': attempt.orderIdempotencyKey,
+              ...operationHeaders(operationId),
+            },
+          },
+        );
+        order = data.order as Order;
+        committedOrder = order;
+        requirePrepaidAttemptSaved({ ...attempt, order }, originUserId);
+        if (!isSessionCurrent()) {
+          if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
+            useCartStore.getState().clearCart();
+          }
+          return;
+        }
+      }
+
+      if (!committedBill) {
+        failureOperation = 'bill.generate';
+        failureStage = 'bill_generation';
+        const { data: generatedBill } = await api.post(
+          '/bills/generate',
+          { order_id: order.id },
+          {
+            headers: {
+              ...liveAuthHeadersFor(originContext),
+              ...operationHeaders(operationId),
+            },
+          },
+        );
+        committedBill = generatedBill.bill as Bill;
+        attempt = { ...attempt, order, bill: committedBill };
+        requirePrepaidAttemptSaved(attempt, originUserId);
+        if (!isSessionCurrent()) {
+          if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
+            useCartStore.getState().clearCart();
+          }
+          return;
+        }
+      }
+
+      failureOperation = 'payment.create';
+      failureStage = 'payment_submission';
+      const customerIdForPayment = committedBill.customer_id ?? order.customer_id ?? null;
+      const paymentResponse = await api.post(
+        `/bills/${committedBill.id}/payment`,
+        {
+          method: 'cash',
+          ...(customerIdForPayment != null ? { customer_id: customerIdForPayment } : {}),
+        },
+        {
+          headers: {
+            ...liveAuthHeadersFor(originContext),
+            'Idempotency-Key': attempt.paymentIdempotencyKey,
+            ...operationHeaders(operationId),
+          },
+        },
+      );
+      const paidBill = (paymentResponse.data?.bill as Bill | undefined) ?? committedBill;
+      const pointsEarned =
+        paymentResponse.data?.loyaltyPointsEarned > 0
+          ? paymentResponse.data.loyaltyPointsEarned
+          : 0;
+
+      if (!isSessionCurrent()) {
+        savePrepaidAttempt({ ...attempt, order, bill: paidBill }, originUserId);
+        if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
+          useCartStore.getState().clearCart();
+        }
+        return;
+      }
+
+      if (paidBill.payment_status !== 'paid') {
+        clearPrepaidAttempt(originUserId);
+        cart.clearCart();
+        setMobileCartOpen(false);
+        await refreshTables();
+        void refreshScheduledOrders();
+        setPaymentBill({ ...paidBill, order });
+        return;
+      }
+
+      if (cart.tableId) {
+        try {
+          const deleted = await heldOrders.removeHeldOrder(
+            cart.tableId,
+            cart.heldOrderId || undefined,
+          );
+          if (!deleted && isSessionCurrent()) await heldOrders.fetchHeldOrders();
+        } catch {
+          // Non-fatal cleanup after committed payment.
+        }
+      }
+
+      cart.clearCart();
+      clearPrepaidAttempt(originUserId);
+      setMobileCartOpen(false);
+      await refreshTables();
+      void refreshScheduledOrders();
+      if (!isSessionCurrent()) return;
+
+      const settledBillForOutput: Bill = {
+        ...paidBill,
+        order: paidBill.order ?? committedBill.order ?? order,
+      };
+      showQuickToastForSettledBill(
+        settledBillForOutput,
+        pointsEarned,
+        customerIdForPayment != null &&
+          String(paidBill.customer_id ?? order.customer_id) === String(customerIdForPayment)
+          ? receiptCustomer
+          : null,
+        originContext,
+      );
+
+      await printKotIfEnabled(
+        enrichOrderForKot(order, selectedTableForKot, selectedCustomerForKot),
+        originContext,
+      );
+      if (!isSessionCurrent()) return;
+      await printBillForTenant(settledBillForOutput, false, undefined, originContext);
+    } catch (error) {
+      if (!isSessionCurrent()) return;
+      if (failureOperation === 'payment.create' && committedOrder && committedBill) {
+        const failure = classifyOrderRequestFailure(error, {
+          operation: 'payment.create',
+          correlationId: operationId || '',
+        });
+        if (
+          failure.trusted &&
+          failure.outcome === 'not_applied' &&
+          failure.displayCode !== 'idempotency_conflict'
+        ) {
+          // Order and bill exist on server, but payment was refused (e.g. closed shift or
+          // kitchen gate). Clear cart & hand off seamlessly to the full PaymentModal.
+          if (cart.tableId) {
+            void heldOrders.removeHeldOrder(cart.tableId, cart.heldOrderId || undefined);
+          }
+          cart.clearCart();
+          clearPrepaidAttempt(originUserId);
+          setMobileCartOpen(false);
+          await refreshTables();
+          void refreshScheduledOrders();
+          await printKotIfEnabled(
+            enrichOrderForKot(committedOrder, selectedTableForKot, selectedCustomerForKot),
+            originContext,
+          );
+          if (!isSessionCurrent()) return;
+          reportOrderRequestFailure(
+            error,
+            t('paymentFailed'),
+            failureOperation,
+            failureStage,
+            operationId || null,
+            originContext,
+          );
+          setPaymentBill({ ...committedBill, order: committedOrder });
+          return;
+        }
+      }
+      if (error instanceof OrderAttemptStorageError) {
+        reportOrderStorageFailure(
+          t('processOrderFailed'),
+          failureOperation === 'payment.create' ? 'payment.create' : 'order.create',
+          operationId || null,
+          originContext,
+        );
+      } else {
+        reportOrderRequestFailure(
+          error,
+          t('processOrderFailed'),
+          failureOperation,
+          failureStage,
+          operationId || null,
+          originContext,
+        );
+      }
+      setPrepaidModalAttempt(attempt);
+      setShowPrepaidCheckout(true);
+    } finally {
+      if (isSessionCurrent() && activeSubmissionTokenRef.current === submissionToken) {
+        setSubmitting(false);
+        activeSubmissionTokenRef.current = null;
+      }
+    }
+  };
+
+  const handleQuickCashTablePay = async (order: Order) => {
+    if (quickPayingTable || !tenantCan(currentTenant, 'payments.take')) return;
+    setQuickPayingTable(true);
+    const originContext = readLiveSupportContext();
+    try {
+      const result = await quickPayExistingOrderWithCash({
+        orderId: order.id,
+        existingBill: order.bill,
+        customerId: order.customer_id,
+        headers: liveAuthHeadersFor(originContext),
+      });
+      if (!checkSessionCurrent(originContext)) return;
+
+      if (result.ok) {
+        setCheckoutTable(null);
+        refreshTables();
+        void refreshScheduledOrders();
+        void refreshPaymentQueueCounts();
+        setPaymentQueueRefreshKey((k) => k + 1);
+
+        let settledBill: Bill = { ...result.bill, order: result.bill.order ?? order };
+        try {
+          const latest = await fetchLatestBill(result.bill.id);
+          if (!checkSessionCurrent(originContext)) return;
+          settledBill = { ...latest, order: latest.order ?? order };
+        } catch {
+          // Keep returned bill when follow-up read fails.
+        }
+        const customerSnapshot = order.customer?.phone
+          ? { phone: order.customer.phone, country_code: order.customer.country_code }
+          : null;
+        showQuickToastForSettledBill(
+          settledBill,
+          result.loyaltyPointsEarned,
+          customerSnapshot,
+          originContext,
+        );
+        await printBillForTenant(settledBill, false, undefined, originContext);
+        return;
+      }
+
+      if (result.fallbackToModal && result.bill) {
+        setCheckoutTable(null);
+        const msg =
+          result.displayCode === 'kitchen_undelivered'
+            ? t('kitchenDeliveryOverridePrompt')
+            : result.displayCode === 'cash_session_required'
+              ? tExpenses('cashSessionClosed')
+              : t('paymentValidationRejected');
+        toast.error(msg);
+        setCheckoutOverridePin(undefined);
+        setPaymentBill({ ...result.bill, order });
+        return;
+      }
+
+      toast.error(t('paymentFailed'));
+    } finally {
+      setQuickPayingTable(false);
     }
   };
 
@@ -3743,17 +4355,24 @@ export default function POSPage() {
         });
       }
       addItemsAttemptRef.current = null;
-      toast.success(t('itemsAddedToOrder', { number: order.order_number }));
       const updatedOrder = data.order as Order;
       const existingItemIds = new Set((order.items || []).map((item) => Number(item.id)));
       const appendedItems =
         Array.isArray(data.added_items) && data.added_items.length > 0
           ? data.added_items
           : (updatedOrder.items || []).filter((item) => !existingItemIds.has(Number(item.id)));
-      await printKotIfEnabled(
+      const selectedCustomerForKot = cart.customer;
+      const appendedOrderForKot = enrichOrderForKot(
         appendedItems.length > 0 ? { ...updatedOrder, items: appendedItems } : updatedOrder,
+        table,
+        order.customer ?? selectedCustomerForKot,
+      );
+      notifyOrderPlacedWithBarPrint(
+        t('itemsAddedToOrder', { number: order.order_number }),
+        appendedOrderForKot,
         originContext,
       );
+      await printKotIfEnabled(appendedOrderForKot, originContext);
       if (!isSessionCurrent()) {
         if (buildCartFingerprint(useCartStore.getState()) === cartFingerprint) {
           useCartStore.getState().clearCart();
@@ -3886,6 +4505,8 @@ export default function POSPage() {
     currency,
     submitting,
     onPlaceOrder: handlePlaceOrder,
+    onQuickCashPay: handleQuickCashPay,
+    canQuickCashPay,
     onSendToPayment: handleSendToPayment,
     onOpenPaymentQueue: () => setShowPaymentQueue(true),
     counterRole: activeCounter?.role || null,
@@ -3921,6 +4542,21 @@ export default function POSPage() {
           } else {
             void handlePlaceOrder();
           }
+        }
+      },
+      onQuickCashPay: () => {
+        if (
+          !submitting &&
+          !pendingOrder &&
+          canQuickCashPay &&
+          cart.items.length > 0 &&
+          !(
+            multiCounterEnabled &&
+            activeCounter?.role === 'ordering' &&
+            (cart.orderType === 'takeaway' || cart.orderType === 'dine_in')
+          )
+        ) {
+          void handleQuickCashPay();
         }
       },
       onToggleTables: () => {
@@ -4501,6 +5137,8 @@ export default function POSPage() {
         onShowPrintMenu={() => setShowPrintMenuModal(true)}
         fullscreen={fullscreen}
         onToggleFullscreen={toggleFullscreen}
+        rushMode={rushMode}
+        onToggleRushMode={handleToggleRushMode}
         onCustomerModalOpenChange={setTopbarCustomerModalOpen}
         scheduledOrderCount={totalActiveScheduled}
         blockedScheduledCount={totalBlockedScheduled}
@@ -4539,12 +5177,14 @@ export default function POSPage() {
             setSearch={setSearch}
             currency={currency}
             onProductClick={handleProductClick}
+            onCustomizeProduct={handleCustomizeProduct}
             onScannedVariant={handleScannedVariant}
             onScaledProduct={(product, quantity) => cart.addItem(product, quantity)}
             sidebarOpen={leftSidebarOpen}
             categorySort={categorySort}
             itemSort={itemSort}
             collapseCategories
+            hideCategoriesOnDesktop
           />
         </div>
 
@@ -4644,6 +5284,9 @@ export default function POSPage() {
           reservePrintWindow={reserveModalPrintWindow}
           canGenerateBill={tenantCan(currentTenant, 'bills.generate')}
           canReadBills={tenantCan(currentTenant, 'bills.read')}
+          canTakePayment={tenantCan(currentTenant, 'payments.take')}
+          onQuickCashPay={handleQuickCashTablePay}
+          quickPaying={quickPayingTable}
           onPayment={(bill, overridePin) => {
             if (!checkoutTable) return;
             setCheckoutTable(null);
@@ -4722,6 +5365,8 @@ export default function POSPage() {
           onRegisterDismissHandler={registerPaymentModalDismiss}
           onPrintBill={handleModalPrintBill}
           reservePrintWindow={reserveModalPrintWindow}
+          autoPrefillCash={autoPrefillCash}
+          quickReturnAfterPayment={quickReturnAfterPayment}
           onClose={() => {
             setPaymentBill(null);
             setCheckoutOverridePin(undefined);
@@ -4810,6 +5455,8 @@ export default function POSPage() {
           onRegisterDismissHandler={registerPrepaidModalDismiss}
           onPrintBill={handleModalPrintBill}
           reservePrintWindow={reserveModalPrintWindow}
+          autoPrefillCash={autoPrefillCash}
+          quickReturnAfterPayment={quickReturnAfterPayment}
           onCheckRecovery={async () => {
             const originContext = readLiveSupportContext();
             try {

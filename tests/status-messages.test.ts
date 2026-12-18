@@ -33,7 +33,8 @@ const appLanguages = [...block.matchAll(/^ {2}(?:'([a-z-]+)'|([a-z]+)): \{$/gm)]
   (match) => match[1] ?? match[2],
 );
 
-assert.ok(appLanguages.length >= 24, 'the app language registry was parsed');
+assert.ok(appLanguages.length >= 1, 'the app language registry was parsed');
+assert.ok(appLanguages.includes('ar'), 'the app language registry includes ar');
 for (const language of appLanguages) {
   assert.ok(STATUS_LANGUAGES.includes(language), `${language} has startup/shutdown messages`);
   for (const key of KEYS) {
@@ -46,16 +47,12 @@ for (const language of STATUS_LANGUAGES) {
 }
 for (const rtl of RTL_STATUS_LANGUAGES) assert.ok(appLanguages.includes(rtl));
 
-assert.equal(resolveStatusLanguage('es'), 'es');
-assert.equal(resolveStatusLanguage('es-MX'), 'es');
-assert.equal(resolveStatusLanguage('en-US'), 'en');
-assert.equal(resolveStatusLanguage('zh-TW'), 'zh-tw');
-assert.equal(resolveStatusLanguage('zh-Hant-HK'), 'zh-tw');
-assert.equal(resolveStatusLanguage('zh-CN'), 'zh');
-assert.equal(resolveStatusLanguage('tl-PH'), 'fil');
-assert.equal(resolveStatusLanguage('xx'), 'en');
-assert.equal(resolveStatusLanguage(null), 'en');
-assert.equal(getStatusMessage('starting', 'unknown')[0], 'Starting Flo');
+assert.equal(resolveStatusLanguage('ar'), 'ar');
+assert.equal(resolveStatusLanguage('ar-SA'), 'ar');
+assert.equal(resolveStatusLanguage('en-US'), 'ar');
+assert.equal(resolveStatusLanguage('xx'), 'ar');
+assert.equal(resolveStatusLanguage(null), 'ar');
+assert.equal(getStatusMessage('starting', 'unknown')[0], 'جارٍ تشغيل كافيه مزاج');
 
 assert.equal(
   shouldQuitOnAllWindowsClosed('win32', false, true),

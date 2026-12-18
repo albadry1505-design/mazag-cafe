@@ -71,12 +71,12 @@ const SERVICE_MODEL_KEYS = {
   hybrid: { label: 'hybridLabel', desc: 'hybridDesc', details: 'hybridDetails' },
 } as const satisfies Record<ServiceModel, { label: SetupKey; desc: SetupKey; details: SetupKey }>;
 
-// Only Arabic and English are selectable in Mazag Cafe setup.
+// Only Arabic is selectable in Mazag Cafe setup.
 const SELECTABLE_LANGUAGES: Language[] =
   typeof getSelectableLanguages === 'function'
     ? getSelectableLanguages()
     : (Object.keys(LANGUAGES) as Language[]).filter(
-        (lang) => LANGUAGES[lang]?.selectable && (lang === 'ar' || lang === 'en'),
+        (lang) => LANGUAGES[lang]?.selectable && lang === 'ar',
       );
 
 const SETUP_COUNTRY_CODE = typeof DEFAULT_COUNTRY_CODE === 'string' ? DEFAULT_COUNTRY_CODE : 'EG';
@@ -118,7 +118,7 @@ export default function SetupPage() {
   // Wizard language follows shared store to update translations immediately.
   const language = usePosSettingsStore((s) => s.language);
   const setStoreLanguage = usePosSettingsStore((s) => s.setLanguage);
-  const [browserLanguage, setBrowserLanguage] = useState<Language>('en');
+  const [browserLanguage, setBrowserLanguage] = useState<Language>('ar');
   const initialCountryProfile = getCountryByCode(SETUP_COUNTRY_CODE);
   const [country, setCountry] = useState<string>(initialCountryProfile?.code ?? SETUP_COUNTRY_CODE);
   const [currency, setCurrency] = useState<string>(
@@ -173,7 +173,7 @@ export default function SetupPage() {
   // Country labels are generated from CLDR data, which can differ between the server
   // and the browser even within the same locale. Keep the first paint deterministic
   // and only switch to the locale-specific names after hydration.
-  const resolvedCountryLocale = mounted ? locale : 'en';
+  const resolvedCountryLocale = mounted ? locale : 'ar-SA';
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(() => {

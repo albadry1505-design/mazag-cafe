@@ -447,6 +447,7 @@ function installCheckoutComponentMocks(
       loadFailed?: boolean;
     };
     role?: string;
+    toastCustom?: (renderer: any, opts?: any) => void;
   } = {},
 ) {
   const Icon = () => null;
@@ -493,6 +494,7 @@ function installCheckoutComponentMocks(
     'frontend/src/components/pos/CheckoutPaymentStation.tsx',
     'frontend/src/components/pos/TouchNumberPad.tsx',
     'frontend/src/components/pos/TaxBreakdown.tsx',
+    'frontend/src/components/pos/QuickPaymentToast.tsx',
   ]) {
     delete require.cache[path.resolve(ROOT, rel)];
   }
@@ -515,7 +517,12 @@ function installCheckoutComponentMocks(
       );
     }
     if (request === 'react-hot-toast') {
-      const toastFn = Object.assign(() => {}, { success: () => {}, error: () => {} });
+      const toastFn = Object.assign(() => {}, {
+        success: () => {},
+        error: () => {},
+        custom: (renderer: any, opts?: any) => overrides.toastCustom?.(renderer, opts),
+        dismiss: () => {},
+      });
       return { __esModule: true, default: toastFn, toast: toastFn };
     }
     if (request === '@/store/auth') {
@@ -6496,6 +6503,249 @@ async function testTableCheckoutChildEscapeBusyGuards() {
   );
 }
 
+async function testAutoPrefillCashAndQuickReturnFlow() {
+  console.log('\n--- 15. Auto-Prefill Cash & Quick Return After Payment ---');
+
+  await withAliases(async () => {
+    const unpaidBill = makeBill('bill-fast-1', 25.5);
+
+    // A. PaymentModal with autoPrefillCash + quickReturnAfterPayment
+    const pmHarness = createStatefulHarness();
+    const hadWindow = 'window' in globalThis;
+    const prevWindow = (globalThis as any).window;
+    const keyListeners = new Set<(e: any) => void>();
+    (globalThis as any).window = {
+      ...(prevWindow || {}),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        if (ev === 'keydown') keyListeners.add(fn);
+      },
+      removeEventListener: (ev: string, fn: (e: any) => void) => {
+        if (ev === 'keydown') keyListeners.delete(fn);
+      },
+    };
+    try {
+      const customToasts: Array<{ rendered: any; opts: any }> = [];
+      const postCalls: Array<{ url: string; body: any }> = [];
+      let paidCalls = 0;
+
+      installCheckoutComponentMocks(pmHarness, {
+        toastCustom: (renderer, opts) => {
+          customToasts.push({
+            rendered: typeof renderer === 'function' ? renderer({ id: 't-1', visible: true }) : null,
+            opts,
+          });
+        },
+        apiPost: async (url: string, body: any) => {
+          postCalls.push({ url, body });
+          return {
+            data: {
+              bill: {
+                ...makeBill('bill-fast-1', 0),
+                total: 25.5,
+                paid_amount: 25.5,
+                balance: 0,
+                payment_status: 'paid',
+              },
+            },
+          };
+        },
+      });
+
+      const pmPath = path.resolve(ROOT, 'frontend/src/components/pos/PaymentModal.tsx');
+      delete require.cache[pmPath];
+      const PaymentModal = require(pmPath).default;
+
+      let tree = pmHarness.renderAndSettle(PaymentModal, {
+        bill: unpaidBill,
+        currency: 'USD',
+        autoPrefillCash: true,
+        quickReturnAfterPayment: true,
+        onClose: () => {},
+        onPaid: () => {
+          paidCalls += 1;
+        },
+      });
+
+      const cashInput = collectElements(
+        tree,
+        (el) => el.type === 'input' && el.props?.['aria-label'] === 'methodCash amount',
+      )[0];
+      assert.equal(cashInput.props.value, '25.5', 'autoPrefillCash initializes Cash to full balance');
+
+      const cardBtn = collectElements(
+        tree,
+        (el) => el.type === 'button' && el.props?.title === 'methodCard',
+      )[0];
+      cardBtn.props.onClick();
+      tree = pmHarness.renderAndSettle(PaymentModal, {
+        bill: unpaidBill,
+        currency: 'USD',
+        autoPrefillCash: true,
+        quickReturnAfterPayment: true,
+        onClose: () => {},
+        onPaid: () => {
+          paidCalls += 1;
+        },
+      });
+      const cardInputAfter = collectElements(
+        tree,
+        (el) => el.type === 'input' && el.props?.['aria-label'] === 'methodCard amount',
+      )[0];
+      const cashInputAfter = collectElements(
+        tree,
+        (el) => el.type === 'input' && el.props?.['aria-label'] === 'methodCash amount',
+      )[0];
+      assert.equal(cardInputAfter.props.value, '25.5', '1-tap Card switch moves full balance to Card');
+      assert.equal(cashInputAfter.props.value, '', '1-tap Card switch clears prefilled Cash');
+
+      // Switch back to Cash and hit Enter immediately -> submits and calls onPaid without Done modal
+      const cashBtn = collectElements(
+        tree,
+        (el) => el.type === 'button' && el.props?.title === 'methodCash',
+      )[0];
+      cashBtn.props.onClick();
+      tree = pmHarness.renderAndSettle(PaymentModal, {
+        bill: unpaidBill,
+        currency: 'USD',
+        autoPrefillCash: true,
+        quickReturnAfterPayment: true,
+        onClose: () => {},
+        onPaid: () => {
+          paidCalls += 1;
+        },
+      });
+
+      for (const fn of keyListeners) {
+        fn({
+          key: 'Enter',
+          code: 'Enter',
+          repeat: false,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          shiftKey: false,
+          defaultPrevented: false,
+          target: null,
+          preventDefault() {
+            this.defaultPrevented = true;
+          },
+        });
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      tree = pmHarness.renderAndSettle(PaymentModal, {
+        bill: unpaidBill,
+        currency: 'USD',
+        autoPrefillCash: true,
+        quickReturnAfterPayment: true,
+        onClose: () => {},
+        onPaid: () => {
+          paidCalls += 1;
+        },
+      });
+
+      assert.equal(postCalls.length, 1, 'Enter submits prefilled payment immediately');
+      assert.equal(paidCalls, 1, 'quickReturnAfterPayment calls onPaid immediately on settlement');
+      assert.equal(customToasts.length, 1, 'quickReturnAfterPayment shows quick payment toast');
+      assert.ok(
+        !renderToStaticMarkup(tree).includes('paymentRecorded'),
+        'quickReturnAfterPayment skips blocking Done completion screen',
+      );
+    } finally {
+      pmHarness.cleanupAll();
+      if (!hadWindow) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWindow;
+    }
+
+    // B. PrepaidCheckoutModal with autoPrefillCash + quickReturnAfterPayment
+    const prepaidHarness = createStatefulHarness();
+    const hadWin2 = 'window' in globalThis;
+    const prevWin2 = (globalThis as any).window;
+    if (!hadWin2) {
+      (globalThis as any).window = { addEventListener: () => {}, removeEventListener: () => {} };
+    }
+    try {
+      const overrideState: {
+        discount: { type: 'amount' | 'percentage'; value: number; reason?: string } | null;
+      } = { discount: null };
+      const prepaidToasts: Array<{ rendered: any }> = [];
+      let closeCalls = 0;
+
+      installCheckoutComponentMocks(prepaidHarness, {
+        get discount() {
+          return overrideState.discount;
+        },
+        toastCustom: (renderer) => {
+          prepaidToasts.push({
+            rendered: typeof renderer === 'function' ? renderer({ id: 'pt-1', visible: true }) : null,
+          });
+        },
+      });
+
+      const prepaidPath = path.resolve(
+        ROOT,
+        'frontend/src/components/pos/PrepaidCheckoutModal.tsx',
+      );
+      delete require.cache[prepaidPath];
+      const PrepaidCheckoutModal = require(prepaidPath).default;
+
+      const props = {
+        currency: 'USD',
+        autoPrefillCash: true,
+        quickReturnAfterPayment: true,
+        onClose: () => {
+          closeCalls += 1;
+        },
+        onConfirm: async () => ({
+          bill: {
+            ...makeBill('bill-pre-fast', 0),
+            total: 15,
+            paid_amount: 15,
+            balance: 0,
+            payment_status: 'paid',
+          },
+          customer: null,
+          pointsEarned: 0,
+        }),
+      };
+
+      let tree = prepaidHarness.renderAndSettle(PrepaidCheckoutModal, props);
+      let cashInput = collectElements(
+        tree,
+        (el) => el.type === 'input' && el.props?.['aria-label'] === 'methodCash amount',
+      )[0];
+      assert.equal(cashInput.props.value, '20', 'Prepaid autoPrefillCash fills 20 once preview loads');
+
+      // Discount updates rescale auto-prefilled Cash to 15
+      overrideState.discount = { type: 'amount', value: 5, reason: 'promo' };
+      tree = prepaidHarness.renderAndSettle(PrepaidCheckoutModal, props);
+      cashInput = collectElements(
+        tree,
+        (el) => el.type === 'input' && el.props?.['aria-label'] === 'methodCash amount',
+      )[0];
+      assert.equal(cashInput.props.value, '15', 'Prepaid auto-prefilled Cash tracks discount');
+
+      // Confirm payment -> calls onClose immediately and shows quick toast
+      const footerZone = collectElements(
+        tree,
+        (el) => el.props?.['data-checkout-zone'] === 'footer',
+      )[0];
+      const buttons = collectElements(footerZone, (el) => el.type === 'button');
+      const submitBtn = buttons[buttons.length - 1];
+      submitBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+
+      assert.equal(closeCalls, 1, 'Prepaid quickReturnAfterPayment calls onClose immediately');
+      assert.equal(prepaidToasts.length, 1, 'Prepaid quickReturnAfterPayment shows quick toast');
+    } finally {
+      prepaidHarness.cleanupAll();
+      if (!hadWin2) delete (globalThis as any).window;
+      else (globalThis as any).window = prevWin2;
+    }
+  });
+
+  console.log('  ✓ Auto-prefill cash & quick return after payment verified');
+}
+
 async function run() {
   await testQuickTenderAndMinorMath();
   await testTouchNumberPadAndStationStructure();
@@ -6514,6 +6764,7 @@ async function run() {
   await testCol1PanelHeaderBodyConsistency();
   await testDiscountPinErrorAndStatusStripRecovery();
   await testTableCheckoutChildEscapeBusyGuards();
+  await testAutoPrefillCashAndQuickReturnFlow();
   console.log('\n✅ All checkout quick-tender and guard tests passed.');
 }
 

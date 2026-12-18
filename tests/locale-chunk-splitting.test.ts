@@ -90,7 +90,7 @@ function run(): void {
   }
 
   const MARKERS = getLocaleMarkers();
-  const nonEnglishLangs = Object.keys(MARKERS).filter((l) => l !== 'en');
+  const secondaryLangs = Object.keys(MARKERS).filter((l) => l !== 'ar');
 
   const chunks = walkFiles(chunksDir, (name) => name.endsWith('.js'));
   assert(chunks.length > 0, 'no chunks found in frontend/out/_next/static/chunks');
@@ -100,15 +100,15 @@ function run(): void {
     return content.includes(marker) || decodeJavaScriptEscapes(content).includes(marker);
   });
 
-  const enFiles = filesWith(MARKERS.en);
-  assertNotStaleBuildOutput('en', enFiles.length);
+  const arFiles = filesWith(MARKERS.ar);
+  assertNotStaleBuildOutput('ar', arFiles.length);
   assert(
-    enFiles.length >= 1,
-    `packaged English messages must ship eagerly (cold-boot fallback), found in ${enFiles.length} chunks`,
+    arFiles.length >= 1,
+    `packaged Arabic messages must ship eagerly (cold-boot bundle), found in ${arFiles.length} chunks`,
   );
 
   const lazyByLang: Record<string, string> = {};
-  for (const lang of nonEnglishLangs) {
+  for (const lang of secondaryLangs) {
     const files = filesWith(MARKERS[lang]);
     assertNotStaleBuildOutput(lang, files.length);
     assert(
@@ -119,11 +119,11 @@ function run(): void {
   }
   const lazyNames = new Set(Object.values(lazyByLang));
   assert(
-    lazyNames.size === nonEnglishLangs.length,
-    `Non-English languages (${nonEnglishLangs.join(', ')}) must each have their own distinct chunk`,
+    lazyNames.size === secondaryLangs.length,
+    `Secondary languages (${secondaryLangs.join(', ')}) must each have their own distinct chunk`,
   );
 
-  // 1. No page eagerly references the lazy locale chunks.
+  // 1. No page eagerly references lazy secondary locale chunks.
   const pages = walkFiles(OUT, (name) => name === 'index.html');
   assert(pages.length > 0, 'no index.html pages found in frontend/out');
   const eagerRefs: Array<{ page: string; chunk: string }> = [];
@@ -140,7 +140,14 @@ function run(): void {
   );
 
   // 2. Offline invariant: locale chunks are pure packaged assets.
-  for (const lang of nonEnglishLangs) {
+  for (const file of arFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert(
+      !/https?:\/\//.test(content),
+      `ar locale chunk must contain no external network references`,
+    );
+  }
+  for (const lang of secondaryLangs) {
     const file = chunks.find((f) => path.basename(f) === lazyByLang[lang]);
     const content = fs.readFileSync(file as string, 'utf8');
     assert(
@@ -151,8 +158,8 @@ function run(): void {
 
   const kb = (f: string): string => (fs.statSync(f).size / 1024).toFixed(0);
   console.log('Locale chunk splitting (#375):');
-  console.log(`  ✓ packaged English eager (fallback) — ${enFiles.length} chunk(s)`);
-  for (const lang of nonEnglishLangs) {
+  console.log(`  ✓ packaged Arabic eager (cold-boot) — ${arFiles.length} chunk(s)`);
+  for (const lang of secondaryLangs) {
     const file = chunks.find((f) => path.basename(f) === lazyByLang[lang]) as string;
     console.log(`  ✓ ${lang} lazy chunk (${lazyByLang[lang]}) — ${kb(file)} KB, not eager on any page, no external refs`);
   }

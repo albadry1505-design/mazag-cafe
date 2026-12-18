@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import { randomUUID } from 'node:crypto';
 import { getDatabase, now } from '../db';
 import { requirePermission } from '../services/authorization';
+import { sortTablesNaturally, type SortableTableLike } from '../../shared/table-sort';
 
 const router = Router();
 
@@ -105,9 +106,11 @@ router.get('/:id', requirePermission('kitchen.stations.manage'), (req: Request, 
       return res.status(404).json({ error: 'Kitchen station not found' });
     }
 
-    const tables = db
-      .prepare('SELECT * FROM tables WHERE kitchen_station_id = ?')
-      .all(req.params.id);
+    const tables = sortTablesNaturally(
+      db
+        .prepare('SELECT * FROM tables WHERE kitchen_station_id = ?')
+        .all(req.params.id) as Array<SortableTableLike & Record<string, unknown>>,
+    );
     const users = db
       .prepare(`
       SELECT u.id, u.name, u.role FROM station_users su

@@ -375,9 +375,9 @@ const PRINTER_OFFLINE_DETAIL_RE = /\buse printer offline\b/i;
 /** Translator bootstrap outside React, matching the pattern in warnings-toast.ts / kot-web-print.ts. */
 function bootstrapPrinterTranslator(): ((key: string) => string) | null {
   try {
-    const lang = usePosSettingsStore.getState().language ?? 'en';
-    const locale = LANGUAGES[lang]?.locale ?? 'en';
-    const messages = getCachedMessages(lang) ?? getCachedMessages('en') ?? {};
+    const lang = usePosSettingsStore.getState().language ?? 'ar';
+    const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
+    const messages = getCachedMessages(lang) ?? getCachedMessages('ar') ?? {};
     return createTranslator({ locale, messages }) as unknown as (key: string) => string;
   } catch {
     return null;

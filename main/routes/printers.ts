@@ -936,7 +936,7 @@ router.post(
             timeStyle: 'short',
           },
         ),
-        baseDirection: detectPrintLanguageDirection(settings.language || 'en'),
+        baseDirection: detectPrintLanguageDirection(settings.language || 'ar'),
         formatPrice: (price) =>
           formatCurrencyForTenant(price, regional.country, regional.currency, regional.preferences),
       });
@@ -998,7 +998,7 @@ router.post(
         menu,
         getHttpRequestSignal(req),
         targetPrinter,
-        settings.language || 'en',
+        settings.language || 'ar',
       );
       if (!result.ok) {
         return res.status(502).json({
@@ -1862,15 +1862,15 @@ router.post(
 
 export const printerRoutes = router;
 
-/** Tenant-configured language for print labels, defaulting to 'en'. */
+/** Tenant-configured language for print labels, defaulting to 'ar'. */
 export function tenantLanguage(db: ReturnType<typeof getDatabase>): string {
   try {
     const row = db.prepare("SELECT value FROM settings WHERE key = 'language'").get() as
       | { value?: string }
       | undefined;
-    return row?.value || 'en';
+    return row?.value || 'ar';
   } catch {
-    return 'en';
+    return 'ar';
   }
 }
 
@@ -1919,7 +1919,7 @@ export async function autoPrintReleasedOrderKot(
 ): Promise<boolean> {
   try {
     if (!isKotPrintingEnabled()) return false;
-    if (tenantSettingValue(db, 'auto_print_kot') !== 'true') return false;
+    if (tenantSettingValue(db, 'auto_print_kot') === 'false') return false;
 
     const printer = db
       .prepare(

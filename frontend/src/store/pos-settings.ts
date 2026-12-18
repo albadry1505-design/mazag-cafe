@@ -42,6 +42,10 @@ export interface PosSettingsState {
   customerMandatory: boolean;
   // Auto-advances phone to name when typed digits form a valid number.
   enforcePhoneLength: boolean;
+  // Auto-fills exact balance into Cash when checkout modal opens.
+  autoPrefillCash: boolean;
+  // Closes checkout modal immediately on settlement and shows a quick toast with print/WhatsApp actions.
+  quickReturnAfterPayment: boolean;
   billingType: 'postpaid' | 'prepaid';
   serviceModel: ServiceModel;
   tablesRequired: boolean;
@@ -92,11 +96,20 @@ export interface PosSettingsState {
   kotLanguagePolicy: KotLanguagePolicy;
   // Idle auto-lock timeout in minutes (0 = off).
   autoLockMinutes: AutoLockMinutes;
+  // Rush Mode (peak hours streamlined POS view — keeps all features accessible).
+  rushMode: boolean;
+  // Pinned quick-access product IDs shown at the top of the POS grid.
+  pinnedProductIds: string[];
   // Actions
+  setRushMode: (enabled: boolean) => void;
+  togglePinnedProduct: (productId: string) => void;
+  clearPinnedProducts: () => void;
   setShowProductImages: (show: boolean) => void;
   setProductTileSize: (size: ProductTileSize) => void;
   setCustomerMandatory: (mandatory: boolean) => void;
   setEnforcePhoneLength: (enabled: boolean) => void;
+  setAutoPrefillCash: (enabled: boolean) => void;
+  setQuickReturnAfterPayment: (enabled: boolean) => void;
   setAutoLockMinutes: (minutes: AutoLockMinutes) => void;
   setLanguage: (lang: Language) => void;
   setPrinterPaperSize: (size: PaperSize) => void;
@@ -190,6 +203,8 @@ export const usePosSettingsStore = create<PosSettingsState>()(
       productTileSize: 'small',
       customerMandatory: false,
       enforcePhoneLength: false,
+      autoPrefillCash: true,
+      quickReturnAfterPayment: true,
       billingType: 'postpaid',
       serviceModel: 'finedine',
       tablesRequired: true,
@@ -198,7 +213,7 @@ export const usePosSettingsStore = create<PosSettingsState>()(
       printerPaperSize: 'thermal58',
       printerEnabled: false,
       printerPrintMode: 'escpos',
-      autoPrintKot: false,
+      autoPrintKot: true,
       autoPrintBill: false,
       whatsappShareEnabled: true,
       // Web print defaults
@@ -236,11 +251,26 @@ export const usePosSettingsStore = create<PosSettingsState>()(
       billLanguagePolicy: defaultPrintLanguagePolicy(),
       kotLanguagePolicy: defaultPrintLanguagePolicy(),
       autoLockMinutes: 0,
+      rushMode: false,
+      pinnedProductIds: [],
       // Actions
+      setRushMode: (rushMode) => set({ rushMode }),
+      togglePinnedProduct: (productId) =>
+        set((state) => {
+          const exists = state.pinnedProductIds.includes(productId);
+          return {
+            pinnedProductIds: exists
+              ? state.pinnedProductIds.filter((id) => id !== productId)
+              : [...state.pinnedProductIds, productId].slice(0, 12),
+          };
+        }),
+      clearPinnedProducts: () => set({ pinnedProductIds: [] }),
       setShowProductImages: (show) => set({ showProductImages: show }),
       setProductTileSize: (size) => set({ productTileSize: normalizeProductTileSize(size) }),
       setCustomerMandatory: (mandatory) => set({ customerMandatory: mandatory }),
       setEnforcePhoneLength: (enabled) => set({ enforcePhoneLength: enabled }),
+      setAutoPrefillCash: (enabled) => set({ autoPrefillCash: enabled }),
+      setQuickReturnAfterPayment: (enabled) => set({ quickReturnAfterPayment: enabled }),
       setAutoLockMinutes: (autoLockMinutes) =>
         set({ autoLockMinutes: normalizeAutoLockMinutesValue(autoLockMinutes) }),
       setLanguage: (language) => set({ language }),
@@ -411,7 +441,7 @@ export const usePosSettingsStore = create<PosSettingsState>()(
           ),
         ) as PosSettingsState,
       // Migrates legacy store keys (GSTIN rename, removed A4/A5 paper sizes).
-      version: 7,
+      version: 9,
       migrate: (persisted, version) => {
         const state = persisted as Record<string, unknown>;
         if (version < 1) {
@@ -454,6 +484,13 @@ export const usePosSettingsStore = create<PosSettingsState>()(
         }
         if (version < 7) {
           state.productTileSize = normalizeProductTileSize(state.productTileSize);
+        }
+        if (version < 8) {
+          state.autoPrintKot = true;
+        }
+        if (version < 9) {
+          state.autoPrefillCash ??= true;
+          state.quickReturnAfterPayment ??= true;
         }
         return state as unknown as PosSettingsState;
       },

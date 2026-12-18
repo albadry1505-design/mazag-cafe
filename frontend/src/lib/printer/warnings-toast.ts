@@ -14,16 +14,16 @@ const MAX_LISTED_LINES = 8;
 
 function resolveLanguage(): Language {
   try {
-    return usePosSettingsStore.getState().language ?? 'en';
+    return usePosSettingsStore.getState().language ?? 'ar';
   } catch {
-    return 'en';
+    return 'ar';
   }
 }
 
-/** Same translator bootstrap as web-print.ts: cached bundle, English fallback. */
+/** Same translator bootstrap as web-print.ts: cached bundle, Arabic fallback. */
 function getTranslator(lang: Language): (key: string, values?: Record<string, unknown>) => string {
-  const locale = LANGUAGES[lang]?.locale ?? 'en';
-  const messages = getCachedMessages(lang) ?? getCachedMessages('en') ?? {};
+  const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
+  const messages = getCachedMessages(lang) ?? getCachedMessages('ar') ?? {};
   return createTranslator({ locale, messages }) as unknown as
     (key: string, values?: Record<string, unknown>) => string;
 }

@@ -94,12 +94,12 @@ export function buildKotBytes(
   opts: KotOptions = {},
   warnings?: PrintWarning[],
 ): Uint8Array {
-  const { paperWidth = 58, arabicShaping = false, language = 'en' } = opts;
+  const { paperWidth = 58, arabicShaping = false, language = 'ar' } = opts;
   const textSize = normalizePrinterTextSize(opts.capabilities?.textSize);
   const physicalCols = opts.columns ?? CHARS[paperWidth];
   const cols = layoutColumnsForTextSize(physicalCols, textSize);
   const label = (key: string): string => printLabelResolver(key, language);
-  const locale = opts.locale ?? LANGUAGES[language as Language]?.locale ?? 'en-US';
+  const locale = opts.locale ?? LANGUAGES[language as Language]?.locale ?? 'ar-SA';
   const safePrinterText = safePrinterTextForLanguage(language, cols, opts.capabilities);
   const truncateText = (text: string, max: number): string =>
     truncate(text, max, opts.capabilities);

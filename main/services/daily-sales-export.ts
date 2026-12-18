@@ -2354,9 +2354,9 @@ export function formatDailySalesWhatsAppMessage(
   let language = options?.language || '';
   if (!language) {
     try {
-      language = getSettingValue('language') || 'en';
+      language = getSettingValue('language') || 'ar';
     } catch {
-      language = 'en';
+      language = 'ar';
     }
   }
 

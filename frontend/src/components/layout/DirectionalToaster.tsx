@@ -8,7 +8,7 @@ import { getLanguageDirection, getLanguageFromLocale } from '@/lib/i18n';
  * flip to safely position toasts inline-end without DOM racing. */
 export function DirectionalToaster() {
   const locale = useLocale();
-  const language = getLanguageFromLocale(locale) ?? 'en';
+  const language = getLanguageFromLocale(locale) ?? 'ar';
   const rtl = getLanguageDirection(language) === 'rtl';
 
   return (

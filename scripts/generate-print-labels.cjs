@@ -309,13 +309,14 @@ function generateTypeScript(tables) {
   lines.push('/**');
   lines.push(' * Resolve a receipt/KOT label concept in the requested language.');
   lines.push(' * Unknown languages and unknown languages missing individual entries fall');
-  lines.push(' * back to English so a receipt always renders real labels, never raw keys.');
+  lines.push(' * back to Arabic so a receipt always renders real labels, never raw keys.');
   lines.push(' */');
   lines.push('export function printLabel(lang: string, conceptId: PrintConceptId): string {');
   lines.push(
     '  const table = (PRINT_LABELS as Record<string, PrintLabelTable | undefined>)[lang];',
   );
-  lines.push('  return table?.[conceptId] ?? PRINT_LABELS.en[conceptId];');
+  const defaultLang = LANGUAGES[0];
+  lines.push(`  return table?.[conceptId] ?? PRINT_LABELS[${JSON.stringify(defaultLang)}][conceptId];`);
   lines.push('}');
   lines.push('');
   lines.push('/** True when the generated view carries a dedicated table for `lang`. */');

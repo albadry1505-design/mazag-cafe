@@ -36,6 +36,7 @@ import {
 } from '@/lib/i18n-enums';
 import { TableTurnoverBadge } from '@/components/tables/TableTurnoverBadge';
 import { useFormatCurrency } from '@/hooks/useFormatCurrency';
+import { compareTableLabels, sortTablesNaturally } from '@shared/table-sort';
 
 const statusColors: Record<string, string> = {
   available: 'bg-green-500',
@@ -367,7 +368,7 @@ export default function TablesPage() {
   const fetchTables = async () => {
     try {
       const { data } = await api.get('/tables');
-      setTables(data.tables || []);
+      setTables(sortTablesNaturally(data.tables || []));
     } catch {
       toast.error(tTables('loadFailed'));
     } finally {
@@ -379,7 +380,7 @@ export default function TablesPage() {
     const load = () => {
       api
         .get('/tables')
-        .then(({ data }) => setTables(data.tables || []))
+        .then(({ data }) => setTables(sortTablesNaturally(data.tables || [])))
         .catch(() => toast.error(tTables('loadFailed')))
         .finally(() => setLoading(false));
     };
@@ -427,7 +428,7 @@ export default function TablesPage() {
 
   const namedFloors = [
     ...new Set(tables.map((table) => table.floor?.trim()).filter((f): f is string => Boolean(f))),
-  ].sort((a, b) => a.localeCompare(b));
+  ].sort(compareTableLabels);
 
   const floorCounts = new Map<string, number>();
   let unassignedCount = 0;
@@ -522,19 +523,23 @@ export default function TablesPage() {
       if (editingTable) {
         const { data } = await api.put(`/tables/${editingTable.id}`, payload);
         setTables((current) =>
-          current.map((table) =>
-            table.id === editingTable.id
-              ? { ...data.table, name: data.table.name || data.table.number }
-              : table,
+          sortTablesNaturally(
+            current.map((table) =>
+              table.id === editingTable.id
+                ? { ...data.table, name: data.table.name || data.table.number }
+                : table,
+            ),
           ),
         );
         toast.success(tTables('tableUpdated'));
       } else {
         const { data } = await api.post('/tables', payload);
-        setTables((current) => [
-          ...current,
-          { ...data.table, name: data.table.name || data.table.number },
-        ]);
+        setTables((current) =>
+          sortTablesNaturally([
+            ...current,
+            { ...data.table, name: data.table.name || data.table.number },
+          ]),
+        );
         toast.success(tTables('tableCreated'));
       }
       if (selectedFloor !== 'all') {
@@ -570,10 +575,12 @@ export default function TablesPage() {
         capacity,
         floor: floorName,
       });
-      setTables((current) => [
-        ...current,
-        { ...data.table, name: data.table.name || data.table.number },
-      ]);
+      setTables((current) =>
+        sortTablesNaturally([
+          ...current,
+          { ...data.table, name: data.table.name || data.table.number },
+        ]),
+      );
       toast.success(tTables('tableCreated'));
       setFloorFormOpen(false);
       setSelectedFloor(floorName);

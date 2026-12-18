@@ -35,8 +35,8 @@ export interface DeliverySlipWebPrintOptions {
 }
 
 function translatorFor(lang: Language): (key: string) => string {
-  const locale = LANGUAGES[lang]?.locale ?? 'en';
-  const messages = getCachedMessages(lang) ?? getCachedMessages('en') ?? {};
+  const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
+  const messages = getCachedMessages(lang) ?? getCachedMessages('ar') ?? {};
   return createTranslator({ locale, messages }) as unknown as (key: string) => string;
 }
 
@@ -92,10 +92,10 @@ export function generateDeliverySlipHtml(
   const fontWeight = normalizedTextSize === 'normal' ? 600 : 700;
   const padding = paperWidth === 58 ? '4px' : '6px';
   const paperWidthCss = paperWidth === 58 ? '58mm' : '80mm';
-  const lang = opts.language ?? 'en';
+  const lang = opts.language ?? 'ar';
   const tr = translatorFor(lang);
   const direction = getLanguageDirection(lang);
-  const locale = opts.locale ?? LANGUAGES[lang]?.locale ?? 'en';
+  const locale = opts.locale ?? LANGUAGES[lang]?.locale ?? 'ar-SA';
   const timezone = opts.timezone;
   const textAlign = direction === 'rtl' ? 'right' : 'left';
 

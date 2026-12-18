@@ -1,10 +1,12 @@
 'use client';
 
-import { X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Search, X } from 'lucide-react';
 import type { Table } from '@/lib/types';
 import { useHeldOrdersStore } from '@/store/held-orders';
 import { useTranslations, type AppConfig } from 'use-intl';
 import { TableTurnoverBadge } from '@/components/tables/TableTurnoverBadge';
+import { sortTablesNaturally } from '@shared/table-sort';
 
 interface Props {
   tables: Table[];
@@ -32,6 +34,38 @@ export default function TablePickerModal({
 }: Props) {
   const heldOrders = useHeldOrdersStore();
   const t = useTranslations('pos');
+  const [filter, setFilter] = useState<'all' | 'available' | 'occupied'>('all');
+  const [quickQuery, setQuickQuery] = useState('');
+
+  const availableCount = useMemo(
+    () => tables.filter((tbl) => tbl.status === 'available' || tbl.status === 'reserved').length,
+    [tables],
+  );
+  const occupiedCount = useMemo(
+    () =>
+      tables.filter((tbl) => tbl.status === 'occupied' || heldOrders.hasHeldOrder(tbl.id)).length,
+    [tables, heldOrders],
+  );
+
+  const visibleTables = useMemo(() => {
+    const q = quickQuery.trim().toLowerCase();
+    return sortTablesNaturally(
+      tables.filter((tbl) => {
+        const isHeld = heldOrders.hasHeldOrder(tbl.id);
+        if (filter === 'available' && (isHeld || (tbl.status !== 'available' && tbl.status !== 'reserved'))) {
+          return false;
+        }
+        if (filter === 'occupied' && !isHeld && tbl.status !== 'occupied') {
+          return false;
+        }
+        if (q) {
+          const orderNum = String((tbl.current_order || tbl.activeOrder)?.order_number ?? '').toLowerCase();
+          return tbl.name.toLowerCase().includes(q) || orderNum.includes(q);
+        }
+        return true;
+      }),
+    );
+  }, [tables, filter, quickQuery, heldOrders]);
 
   const handleClick = (table: Table) => {
     if (heldOrders.hasHeldOrder(table.id)) {
@@ -54,15 +88,74 @@ export default function TablePickerModal({
   return (
     <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
       <div className="bg-card rounded-2xl p-6 w-full max-w-lg max-h-[80vh] overflow-y-auto">
-        <div className="flex justify-between items-center mb-4">
+        <div className="flex justify-between items-center mb-3">
           <h2 className="text-lg font-bold">{t('selectTable')}</h2>
           <button onClick={onClose} className="touch-target rounded-full text-gray-400 hover:text-muted-foreground active:bg-muted" aria-label={t('close')}>
             <X size={20} />
           </button>
         </div>
 
+        {tables.length > 0 && (
+          <div className="mb-4 space-y-2">
+            <div className="relative">
+              <Search
+                size={15}
+                className="pointer-events-none absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground"
+              />
+              <input
+                type="text"
+                autoFocus
+                value={quickQuery}
+                onChange={(e) => setQuickQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const q = quickQuery.trim().toLowerCase();
+                    if (!q) return;
+                    const exact = visibleTables.find(
+                      (tbl) => tbl.status !== 'cleaning' && tbl.name.toLowerCase() === q,
+                    );
+                    const candidate =
+                      exact ??
+                      (visibleTables.length === 1 && visibleTables[0].status !== 'cleaning'
+                        ? visibleTables[0]
+                        : null);
+                    if (candidate) {
+                      e.preventDefault();
+                      handleClick(candidate);
+                    }
+                  }
+                }}
+                placeholder={t('quickJumpTablePlaceholder')}
+                className="w-full rounded-xl border border-border bg-background ps-9 pe-3 py-2 text-sm outline-none focus:border-brand"
+              />
+            </div>
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { id: 'all', label: t('tableFilterAll'), count: tables.length },
+                  { id: 'available', label: t('tableFilterAvailable'), count: availableCount },
+                  { id: 'occupied', label: t('tableFilterOccupied'), count: occupiedCount },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setFilter(tab.id)}
+                  className={`flex-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors ${
+                    filter === tab.id
+                      ? 'border-brand bg-brand text-white'
+                      : 'border-border bg-card text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }`}
+                >
+                  {tab.label} ({tab.count})
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         <div className="grid grid-cols-3 gap-3">
-          {tables.map((table) => {
+          {visibleTables.map((table) => {
             const isHeld = heldOrders.hasHeldOrder(table.id);
             const isSelected = selectedTableId === table.id;
             const style = statusStyles[table.status] || statusStyles.available;

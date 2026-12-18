@@ -92,6 +92,7 @@ import {
 import { isScheduledOrderEditLocked } from '@/lib/order-payment-state';
 import { ApproverSelect } from '@/components/ApproverSelect';
 import { useManagerApprovers } from '@/hooks/useManagerApprovers';
+import { showQuickPaymentSuccessToast } from '@/components/pos/QuickPaymentToast';
 
 interface Props {
   bill: Bill;
@@ -109,6 +110,8 @@ interface Props {
   onRegisterDismissHandler?: (handler: (() => boolean) | undefined) => void;
   onPrintBill?: (bill: Bill, reservedWindow?: Window | null) => Promise<void> | void;
   reservePrintWindow?: () => Window | null | undefined;
+  autoPrefillCash?: boolean;
+  quickReturnAfterPayment?: boolean;
 }
 
 interface Payment {
@@ -219,6 +222,8 @@ export default function PaymentModal({
   onRegisterDismissHandler,
   onPrintBill,
   reservePrintWindow,
+  autoPrefillCash = false,
+  quickReturnAfterPayment = false,
 }: Props) {
   const remaining = Number(bill.balance);
   const cartCustomerId = useCartStore((s) => s.customerId);
@@ -263,37 +268,58 @@ export default function PaymentModal({
   const toMinorUnits = (amount: number) => Math.round(amount * minorFactor);
   const remainingMinor = toMinorUnits(remaining);
 
+  const shouldAutoPrefillCashForBill = (
+    targetBill: Bill,
+    attempt: PendingPaymentAttempt | null,
+  ): boolean =>
+    Boolean(
+      autoPrefillCash &&
+      !attempt &&
+      Number(targetBill.balance) > 0 &&
+      targetBill.payment_status !== 'paid' &&
+      targetBill.payment_status !== 'refunded' &&
+      targetBill.payment_status !== 'partially_refunded' &&
+      targetBill.order?.status !== 'cancelled',
+    );
+
   const buildAttemptPaymentRows = (
     attempt: PendingPaymentAttempt | null,
     methods: CustomPaymentMethod[],
-  ): Payment[] => [
-    ...PAYMENT_METHODS.map((method) => {
-      const matched = attempt?.lines.find(
-        (line) => line.method === method.key && line.payment_method_id === undefined,
-      );
-      return {
-        method: method.key,
-        amount:
+    targetBill: Bill = bill,
+  ): Payment[] => {
+    const prefillCash = shouldAutoPrefillCashForBill(targetBill, attempt);
+    return [
+      ...PAYMENT_METHODS.map((method) => {
+        const matched = attempt?.lines.find(
+          (line) => line.method === method.key && line.payment_method_id === undefined,
+        );
+        const amount =
           matched && Number(matched.amount) > 0
             ? formatInput(toDisplayUnit(Number(matched.amount)))
-            : '',
-        ...(matched?.transaction_id ? { transaction_id: matched.transaction_id } : {}),
-      };
-    }),
-    ...methods.map((method) => {
-      const matched = attempt?.lines.find(
-        (line) => line.method === 'custom' && line.payment_method_id === method.id,
-      );
-      return {
-        method: 'custom' as const,
-        payment_method_id: method.id,
-        amount:
-          matched && Number(matched.amount) > 0
-            ? formatInput(toDisplayUnit(Number(matched.amount)))
-            : '',
-      };
-    }),
-  ];
+            : prefillCash && method.key === 'cash'
+              ? formatInput(toDisplayUnit(Number(targetBill.balance)))
+              : '';
+        return {
+          method: method.key,
+          amount,
+          ...(matched?.transaction_id ? { transaction_id: matched.transaction_id } : {}),
+        };
+      }),
+      ...methods.map((method) => {
+        const matched = attempt?.lines.find(
+          (line) => line.method === 'custom' && line.payment_method_id === method.id,
+        );
+        return {
+          method: 'custom' as const,
+          payment_method_id: method.id,
+          amount:
+            matched && Number(matched.amount) > 0
+              ? formatInput(toDisplayUnit(Number(matched.amount)))
+              : '',
+        };
+      }),
+    ];
+  };
   const walletInputFromAttempt = (attempt: PendingPaymentAttempt | null): string => {
     const walletLine = attempt?.lines.find((line) => line.method === 'wallet');
     return walletLine && Number(walletLine.amount) > 0
@@ -338,11 +364,15 @@ export default function PaymentModal({
   const [pointsEarned, setPointsEarned] = useState(0);
   const modalRef = useRef<HTMLDivElement>(null);
   const doneButtonRef = useRef<HTMLButtonElement>(null);
-  const [payments, setPayments] = useState<Payment[]>(buildAttemptPaymentRows(pendingAttempt, []));
+  const [payments, setPayments] = useState<Payment[]>(
+    buildAttemptPaymentRows(pendingAttempt, [], bill),
+  );
   // Tracks whether the cashier has manually typed a split amount — once true, we stop
   // auto-rescaling payment splits (e.g. on discount edits) so we don't clobber their entry.
   const [paymentsTouched, setPaymentsTouched] = useState(Boolean(pendingAttempt));
-  const [autoFilledSingleIndex, setAutoFilledSingleIndex] = useState<number | null>(null);
+  const [autoFilledSingleIndex, setAutoFilledSingleIndex] = useState<number | null>(() =>
+    shouldAutoPrefillCashForBill(bill, pendingAttempt) ? 0 : null,
+  );
   const [processing, setProcessing] = useState(false);
   const [walletBalance, setWalletBalance] = useState<number | null>(null);
   const [walletAmount, setWalletAmount] = useState(walletInputFromAttempt(pendingAttempt));
@@ -759,12 +789,13 @@ export default function PaymentModal({
     setSyncedBill(bill);
     if (billIdChanged) {
       const restored = readRestoredPostpaidAttempt(bill, postpaidAttemptKey);
-      const restoredRows = buildAttemptPaymentRows(restored, customMethods);
+      const restoredRows = buildAttemptPaymentRows(restored, customMethods, bill);
+      const prefilled = shouldAutoPrefillCashForBill(bill, restored);
       setPendingAttempt(restored);
       setSyncedRemaining(remaining);
       setPayments(restoredRows);
       setPaymentsTouched(Boolean(restored));
-      setAutoFilledSingleIndex(null);
+      setAutoFilledSingleIndex(prefilled ? 0 : null);
       setWalletAmount(walletInputFromAttempt(restored));
       setAmountTarget(targetFromAttempt(restored, restoredRows));
       setAppliedEqualShare(null);
@@ -1783,14 +1814,6 @@ export default function PaymentModal({
         return;
       }
       const earned = res.data?.loyaltyPointsEarned > 0 ? res.data.loyaltyPointsEarned : 0;
-      setPointsEarned(earned);
-      if (res.data?.kitchenDeliveryOverridden) {
-        toast.success(t('kitchenDeliveryOverrideSuccess'));
-      } else if (earned > 0) {
-        toast.success(t('paymentRecordedWithPoints', { points: earned }));
-      } else {
-        toast.success(t('paymentRecorded'));
-      }
       const attemptAmount = attempt.zeroBalance ? 0 : attemptTotalMinor(attempt) / minorFactor;
       const recordedTail =
         !attempt.zeroBalance &&
@@ -1837,11 +1860,86 @@ export default function PaymentModal({
           : attemptHasCash && attemptTotalMinor(attempt) > toMinorUnits(settledNow)
             ? (attemptTotalMinor(attempt) - toMinorUnits(settledNow)) / minorFactor
             : 0;
-      setSettledBill({
+      const finalBill: Bill = {
         ...bill,
         ...updatedBill,
         order: updatedBill.order ?? detailOrder ?? bill.order,
-      });
+      };
+      if (quickReturnAfterPayment) {
+        if (res.data?.kitchenDeliveryOverridden) {
+          toast.success(t('kitchenDeliveryOverrideSuccess'));
+        }
+        const tenantSnapshot = {
+          business_name: currentTenant?.business_name || tCommon('businessNameFallback'),
+          currency: currentTenant?.currency || '',
+          country: currentTenant?.country || '',
+        };
+        const customerSnapshot = cartCustomer?.phone ? cartCustomer : null;
+        const quickTitle =
+          earned > 0 ? t('paymentRecordedWithPoints', { points: earned }) : t('paymentRecorded');
+        showQuickPaymentSuccessToast({
+          title: quickTitle,
+          totalFormatted: currencyFmt(settledNow > 0 ? settledNow : Number(finalBill.total) || 0),
+          changeLabel: t('changeReturned'),
+          changeFormatted: settledChange > 0 ? currencyFmt(settledChange) : null,
+          printLabel: t('quickPaymentPrint'),
+          onPrint: async () => {
+            const reservedWindow = reservePrintWindow?.();
+            try {
+              if (onPrintBill) {
+                await onPrintBill(finalBill, reservedWindow);
+                return;
+              }
+              if (!currentTenant) {
+                if (reservedWindow && !reservedWindow.closed) reservedWindow.close();
+                return;
+              }
+              const { usePrinterStore } = await import('@/hooks/usePrinter');
+              await usePrinterStore
+                .getState()
+                .printBill(finalBill, currentTenant, undefined, reservedWindow);
+            } catch {
+              toast.error(tOrders('printReceiptFailed'));
+            }
+          },
+          whatsappLabel: customerSnapshot ? t('quickPaymentWhatsapp') : undefined,
+          onShareWhatsApp: customerSnapshot?.phone
+            ? async () => {
+                if (isWhatsAppReady) {
+                  await sendBillViaFlo(
+                    finalBill,
+                    customerSnapshot.phone,
+                    tenantSnapshot,
+                    whatsappSendT,
+                    { pointsEarned: earned },
+                    locale,
+                  );
+                } else {
+                  const opened = await shareBillViaWhatsApp(
+                    finalBill,
+                    { phone: customerSnapshot.phone, country_code: customerSnapshot.country_code },
+                    tenantSnapshot,
+                    { pointsEarned: earned },
+                    locale,
+                  );
+                  if (!opened) toast.error(tOrders('whatsappFailed'));
+                }
+              }
+            : undefined,
+          closeLabel: t('close'),
+        });
+        onPaid();
+        return;
+      }
+      setPointsEarned(earned);
+      if (res.data?.kitchenDeliveryOverridden) {
+        toast.success(t('kitchenDeliveryOverrideSuccess'));
+      } else if (earned > 0) {
+        toast.success(t('paymentRecordedWithPoints', { points: earned }));
+      } else {
+        toast.success(t('paymentRecorded'));
+      }
+      setSettledBill(finalBill);
       setPaidChangeAmount(settledChange);
       setPaidAmount(settledNow);
       setJustPaid(true);

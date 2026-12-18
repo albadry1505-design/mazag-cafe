@@ -1276,6 +1276,56 @@ async function main() {
     assertEqualOrThrow(putBadRes.status, 400, 'PUT with non-numeric position returns 400');
     console.log('   ✓ PUT rejects invalid coordinates with 400');
 
+    // ═══════════════════════════════════════════════════════════════════
+    // Scenario H: GET /tables sorts tables naturally (T1, T2, ..., T10, T11)
+    // ═══════════════════════════════════════════════════════════════════
+    console.log('\n─── Scenario H: Natural sorting of table labels ───');
+
+    const sortFloor = 'NaturalSortFloor';
+    const unsortedLabels = ['T10', 'T2', 'T1', 'T11', 't3', 'T 4', 'T20', 'T9'];
+    for (const label of unsortedLabels) {
+      const createSortedRes = await api(baseUrl, '/api/tables', {
+        method: 'POST',
+        headers: authHeader,
+        body: { number: label, capacity: 4, floor: sortFloor },
+      });
+      assertEqualOrThrow(createSortedRes.status, 201, `Created table ${label}`);
+    }
+
+    const sortedRes = await api(
+      baseUrl,
+      `/api/tables?floor=${encodeURIComponent(sortFloor)}`,
+      { headers: authHeader },
+    );
+    assertEqualOrThrow(sortedRes.status, 200, 'GET /tables filtered by floor returns 200');
+    strictAssert.deepEqual(
+      sortedRes.data.tables.map((t: any) => t.number),
+      ['T1', 'T2', 't3', 'T 4', 'T9', 'T10', 'T11', 'T20'],
+      'GET /tables returns T1..T20 in natural numeric order instead of lexicographical T1, T10, T11, T2',
+    );
+    console.log('   ✓ GET /tables returns T1, T2, t3, T 4, T9, T10, T11, T20 in natural order');
+
+    const arabicFloor = 'ArabicSortFloor';
+    for (const label of ['طاولة ١٠', 'طاولة ٢', 'طاولة ١']) {
+      const resArabic = await api(baseUrl, '/api/tables', {
+        method: 'POST',
+        headers: authHeader,
+        body: { number: label, capacity: 4, floor: arabicFloor },
+      });
+      assertEqualOrThrow(resArabic.status, 201, `Created Arabic table ${label}`);
+    }
+    const sortedArabicRes = await api(
+      baseUrl,
+      `/api/tables?floor=${encodeURIComponent(arabicFloor)}`,
+      { headers: authHeader },
+    );
+    strictAssert.deepEqual(
+      sortedArabicRes.data.tables.map((t: any) => t.number),
+      ['طاولة ١', 'طاولة ٢', 'طاولة ١٠'],
+      'GET /tables sorts Arabic-Indic numbered tables naturally',
+    );
+    console.log('   ✓ GET /tables sorts Arabic-Indic numbered tables naturally');
+
     console.log('\n✅ All tables string ID tests passed');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

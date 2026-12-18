@@ -224,7 +224,7 @@ export function buildTaxBillBytes(
     trimDecimals = false,
     rawEscPos = true,
     arabicShaping = false,
-    language = 'en',
+    language = 'ar',
   } = opts;
   const labelFor = (key: string): string => printLabelResolver(key, language);
   const textSize = normalizePrinterTextSize(opts.capabilities?.textSize);
@@ -362,7 +362,7 @@ export function buildTaxBillBytes(
         {
           logicalColumns: cols,
           direction: 'ltr',
-          languages: [language ?? 'en'],
+          languages: [language ?? 'ar'],
           capabilities: opts.capabilities,
         },
       );

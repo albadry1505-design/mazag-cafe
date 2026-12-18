@@ -1764,7 +1764,7 @@ export async function printPaymentTicket(
           cutMode: profile.cutMode,
           arabicShaping: capabilities.shaping.arabic,
           columns: cols,
-          language: 'en',
+          language: 'ar',
           capabilities,
           requestPrefix: 'payment-ticket',
         },
@@ -2118,7 +2118,7 @@ export async function printMenuDocument(
   document: MenuDocument,
   signal?: AbortSignal,
   targetPrinter?: unknown,
-  language = 'en',
+  language = 'ar',
 ): Promise<DispatchResult & { bytes?: Buffer; connection_type?: string }> {
   try {
     if (signal?.aborted) return { ok: false, detail: 'Print cancelled during shutdown' };
@@ -2790,7 +2790,7 @@ export function renderPluginReceipt(
   cutMode: PrinterCutMode,
   warnings?: PrintWarning[],
   arabicShaping: boolean = false,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): Buffer {
   if (!template)
@@ -2854,7 +2854,7 @@ export function pluginReceiptLines(
   isReprint: boolean,
   warnings?: PrintWarning[],
   arabicShaping: boolean = false,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): PluginReceiptLines {
   const renderer = parseJson(template.renderer_json, {}) as { id?: string; version?: number };
@@ -3149,7 +3149,7 @@ function escposLineTemplateV1Lines(
   useUnicode: boolean,
   isReprint: boolean,
   arabicShaping: boolean = false,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): PluginReceiptLines {
   const lines: string[] = [];
@@ -3585,7 +3585,7 @@ export function formatCompactReceipt(
   cutMode: PrinterCutMode = 'full',
   warnings?: PrintWarning[],
   arabicShaping: boolean = false,
-  lang: string = 'en',
+  lang: string = 'ar',
   additionalLanguage?: string,
   capabilities?: ThermalPrinterCapabilities,
 ): Buffer {
@@ -3614,7 +3614,7 @@ export function formatClassicReceipt(
   cutMode: PrinterCutMode = 'full',
   warnings?: PrintWarning[],
   arabicShaping: boolean = false,
-  lang: string = 'en',
+  lang: string = 'ar',
   additionalLanguage?: string,
   capabilities?: ThermalPrinterCapabilities,
 ): Buffer {
@@ -3652,7 +3652,7 @@ function isPluginFinancialColumn(column: PluginLineColumn | undefined): boolean 
 function pluginLineItemColumns(
   layout: any,
   cols: number,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): PluginLineColumn[] {
   const configured = layout?.lineItems?.columns;
@@ -3725,7 +3725,7 @@ function pluginDetailLines(layout: any): string[] {
 function pluginItemHeader(
   layout: any,
   cols: number,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string {
   return composePluginColumns(
@@ -3814,7 +3814,7 @@ function pluginItemRows(
   locale: string,
   trimDecimals: boolean,
   fractionDigits: number,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
   const columns = pluginLineItemColumns(layout, cols, lang, capabilities);
@@ -3937,7 +3937,7 @@ function pluginItemLayout(
   locale: string,
   trimDecimals: boolean,
   fractionDigits: number,
-  lang: string = 'en',
+  lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): RasterTextLayout | undefined {
   const configured = fitPluginRowColumns(
@@ -4030,7 +4030,7 @@ function pluginSummaryRow(
   amount: string,
   layout: any,
   cols: number,
-  _lang: string = 'en',
+  _lang: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
   const normalizedLabel = normalizeThermalText(label, capabilities);
@@ -4217,7 +4217,14 @@ export function buildTestPage(
     capabilities ? nativeFallbackCapabilities(capabilities) : undefined,
   );
   if (!capabilities || !rasterCapabilityEnabled(capabilities))
-    return buildEscPos(lines, false, { cutMode, language: lang, columns: width });
+    return buildEscPos(lines, false, {
+      cutMode,
+      language: lang,
+      ...(capabilities
+        ? { capabilities, arabicShaping: Boolean(capabilities.shaping.arabic) }
+        : {}),
+      columns: width,
+    });
   // Explicit shaping capability prevents raster profile passing unshaped Arabic to text.
   const textData = buildEscPos(lines.slice(0, -1), false, {
     cutMode,

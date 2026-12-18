@@ -60,7 +60,7 @@ function currentLanguage(): string {
     try {
       statusLanguage = resolveStatusLanguage(app.getLocale());
     } catch {
-      statusLanguage = 'en';
+      statusLanguage = 'ar';
     }
   }
   return statusLanguage;

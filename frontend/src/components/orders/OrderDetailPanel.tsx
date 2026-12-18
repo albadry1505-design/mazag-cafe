@@ -40,6 +40,7 @@ import {
   Pencil,
   Tag,
   CheckCircle2,
+  Banknote,
 } from 'lucide-react';
 import { useTranslations } from 'use-intl';
 import type { Order, OrderItem, Bill, Customer } from '@/lib/types';
@@ -96,6 +97,7 @@ export interface OrderDetailPanelProps {
     { id: number; print_type: string; user_name: string; printed_at: string }[]
   >;
   generatingBillId: number | null;
+  quickPayingOrderId?: number | null;
   printingBillId: number | null;
   printingSlipOrderId?: number | null;
   sendingWaOrderId: number | null;
@@ -107,6 +109,7 @@ export interface OrderDetailPanelProps {
   linkingCustomer?: boolean;
   onBack?: () => void;
   onCheckout: (orderId: number) => void;
+  onQuickCashPay?: (order: Order) => void;
   onPayBill?: (bill: Bill) => void;
   onAddItems: (order: Order) => void;
   onRefund: (order: Order, bills: Bill[]) => void;
@@ -157,6 +160,7 @@ function OrderDetailContent({
   isWhatsAppReady,
   printHistory,
   generatingBillId,
+  quickPayingOrderId = null,
   printingBillId,
   printingSlipOrderId,
   sendingWaOrderId,
@@ -167,6 +171,7 @@ function OrderDetailContent({
   linkCustomerResults,
   linkingCustomer,
   onCheckout,
+  onQuickCashPay,
   onPayBill,
   onAddItems,
   onRefund,
@@ -1018,9 +1023,25 @@ function OrderDetailContent({
           </div>
         ) : (
           <div className="flex items-center gap-2">
+            {onQuickCashPay && splitBills.length === 0 && (
+              <Button
+                type="button"
+                data-testid="order-quick-cash-pay-btn"
+                onClick={() => onQuickCashPay(order)}
+                disabled={generatingBillId === order.id || quickPayingOrderId === order.id}
+                className="flex-1 h-10 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-semibold text-xs"
+              >
+                {quickPayingOrderId === order.id ? (
+                  <Loader2 size={15} className="animate-spin me-1.5" />
+                ) : (
+                  <Banknote size={15} className="me-1.5" />
+                )}
+                {tOrders('quickCashPay')}
+              </Button>
+            )}
             <Button
               onClick={() => onCheckout(order.id)}
-              disabled={generatingBillId === order.id}
+              disabled={generatingBillId === order.id || quickPayingOrderId === order.id}
               className={`flex-1 h-10 font-semibold text-xs ${
                 payStatus === 'partial'
                   ? 'bg-blue-600 hover:bg-blue-700 text-white'

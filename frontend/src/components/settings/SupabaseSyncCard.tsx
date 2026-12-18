@@ -143,8 +143,22 @@ export function SupabaseSyncCard({ canManage }: { canManage: boolean }) {
   }, [applyStatus]);
 
   useEffect(() => {
-    void fetchStatus();
-  }, [fetchStatus]);
+    let active = true;
+    api
+      .get<SupabaseSyncStatusResponse>('/supabase-sync/status')
+      .then(({ data }) => {
+        if (active) applyStatus(data);
+      })
+      .catch(() => {
+        // Ignore transient read errors
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [applyStatus]);
 
   const handleSave = async (nextEnabledOverride?: boolean) => {
     if (!canManage) return;

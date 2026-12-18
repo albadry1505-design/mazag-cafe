@@ -57,7 +57,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="ar" dir="rtl" suppressHydrationWarning>
       <head>
         {/* gh-513 FOUC guard: apply the last-resolved palette before first
             paint. Priority: ?theme= URL param (standalone windows opened by

@@ -139,7 +139,7 @@ function printReprintBanner(
       widthMultiplier: 2,
       field: 'reprint banner',
     },
-    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'en'], capabilities },
+    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'ar'], capabilities },
   );
   warnings?.push(...layout.warnings);
   enc.align('center').bold(true).width(layout.widthMultiplier).height(2);
@@ -182,7 +182,7 @@ function printLargeOrderNumberBanner(
       widthMultiplier: 2,
       field: 'order number banner',
     },
-    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'en'], capabilities },
+    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'ar'], capabilities },
   );
   enc.align('center').bold(true).width(layout.widthMultiplier).height(2);
   for (const line of layout.lines) {
@@ -224,7 +224,7 @@ function printOnlineOrderBanner(
       widthMultiplier: 2,
       field: 'online order banner',
     },
-    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'en'], capabilities },
+    { logicalColumns: cols, direction: 'ltr', languages: [language ?? 'ar'], capabilities },
   );
   warnings?.push(...layout.warnings);
   enc.align('center').bold(true).width(layout.widthMultiplier).height(2);
@@ -1642,7 +1642,7 @@ export function buildDetailedReceiptBytes(
   const textSize = normalizePrinterTextSize(opts.capabilities?.textSize);
   const physicalCols = opts.columns ?? CHARS[paperWidth];
   const cols = layoutColumnsForTextSize(physicalCols, textSize);
-  const primaryLang = opts.languages?.[0] ?? 'en';
+  const primaryLang = opts.languages?.[0] ?? 'ar';
   const safePrinterText = safePrinterTextForLanguage(primaryLang, useUnicode, opts.capabilities);
   const padRow = (left: string, right: string, _columns?: number): string => {
     void _columns;

@@ -11,6 +11,7 @@ import { randomUUID } from 'crypto';
 import { hasPermission, requirePermission } from '../services/authorization';
 import { notifyKdsUpdate } from '../services/kds';
 import { cloudSync } from '../services/cloud-sync';
+import { sortTablesNaturally, type SortableTableLike } from '../../shared/table-sort';
 
 const router = Router();
 
@@ -151,7 +152,9 @@ router.get('/', requirePermission('tables.view'), (req: Request, res: Response) 
 
     query += ' ORDER BY number';
 
-    const rows = db.prepare(query).all(...params);
+    const rows = sortTablesNaturally(
+      db.prepare(query).all(...params) as Array<SortableTableLike & Record<string, unknown>>,
+    );
     const userId = (req as Request & { user?: { userId?: string } }).user?.userId || '';
     const includeReservationCustomer = hasPermission(userId, 'customers.view');
     const includeOrderItems =

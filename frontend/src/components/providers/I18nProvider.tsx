@@ -12,7 +12,7 @@ import {
 import { getCachedMessages, loadLocaleMessages } from '@/lib/i18n/loader';
 
 /** Wraps application in use-intl's IntlProvider with lazy-loaded messages,
- * packaged English fallback, and atomic locale switching. */
+ * packaged Arabic fallback, and atomic locale switching. */
 function resolveInitialLanguage(): Language {
   if (typeof window !== 'undefined') {
     try {
@@ -48,10 +48,10 @@ export function getDefaultTimeZone(): string {
 
 export function I18nProvider({ children }: { children: ReactNode }) {
   const language = usePosSettingsStore((s) => s.language);
-  const [active, setActive] = useState<Language>('en');
-  const activeRef = useRef<Language>('en');
+  const [active, setActive] = useState<Language>('ar');
+  const activeRef = useRef<Language>('ar');
 
-  // Resolve deterministic initial language (persisted > browser > en)
+  // Resolve deterministic initial language (persisted > browser > ar)
   // and synchronize with posSettingsStore.
   useEffect(() => {
     const initial = resolveInitialLanguage();
@@ -83,8 +83,8 @@ export function I18nProvider({ children }: { children: ReactNode }) {
     };
   }, [language]);
 
-  const config = LANGUAGES[active] ?? LANGUAGES.en;
-  const messages = getCachedMessages(active) ?? getCachedMessages('en') ?? {};
+  const config = LANGUAGES[active] ?? LANGUAGES.ar;
+  const messages = getCachedMessages(active) ?? getCachedMessages('ar') ?? {};
 
   return (
     <IntlProvider

@@ -18,6 +18,7 @@ import {
   normalizeCloudServerUrl,
 } from '../services/cloud-sync';
 import { supabaseSync } from '../services/supabase-sync';
+import { telegramAlerts } from '../services/telegram';
 import {
   DRIVE_RESTORE_CONFIRMATION,
   getGoogleDriveErrorCode,
@@ -167,6 +168,9 @@ const SENSITIVE_SETTING_KEYS = new Set([
   'cloud_last_error',
   'posthog_project_token',
   'posthog_host',
+  'telegram_bot_token',
+  'telegram_admin_chat_id',
+  'telegram_last_error',
 ]);
 
 function isGoogleDriveSettingKey(key: string): boolean {
@@ -181,7 +185,7 @@ const OPTIONAL_SETTING_DEFAULTS: Record<string, string> = {
   receipt_logo: '',
   receipt_logo_raster: '',
   printer_trim_decimals: 'false',
-  auto_print_kot: 'false',
+  auto_print_kot: 'true',
   printer_use_unicode: 'false',
   printer_arabic_shaping: 'false',
   split_checks_enabled: 'false',
@@ -229,7 +233,7 @@ export function isOrdersLayout(value: unknown): value is 'split' | 'cards' {
 
 function maskSetting(key: string, value: string): string {
   if (key === 'cloud_last_error') return value ? 'Cloud service request failed' : '';
-  if (key === 'mobile_pairing_code') return value ? '****' : '';
+  if (key === 'mobile_pairing_code' || key === 'telegram_bot_token') return value ? '****' : '';
   if (!SENSITIVE_SETTING_KEYS.has(key)) return value;
   return value ? `****${value.slice(-4)}` : '';
 }
@@ -278,7 +282,7 @@ function businessShape(s: Record<string, string>) {
     business_day_start_time: s.business_day_start_time || '00:00',
     currency: s.currency || '',
     country: s.country || '',
-    language: s.language || 'en',
+    language: s.language || 'ar',
     tax_registration_number: s.tax_registration_number || '',
     state_code: s.state_code || '',
     business_address: s.business_address || '',
@@ -1908,12 +1912,14 @@ router.put(
       if (value) {
         cloudSync.suspendForOfflineMode();
         supabaseSync.suspendForOfflineMode();
+        telegramAlerts.suspendForOfflineMode();
         whatsapp.suspendForOfflineMode();
         googleDrive.suspendForOfflineMode();
         notifyOfflineModeEnabled();
       } else {
         cloudSync.reload();
         supabaseSync.reload();
+        telegramAlerts.reload();
         cloudSync.refreshRegistrationProfile();
         whatsapp.initFromDb();
         telemetry.resumeDailyChecks();
@@ -2202,7 +2208,7 @@ function parseCashDrawerPulseMethods(raw: string | undefined): string[] {
 
 function printingShape(s: Record<string, string>) {
   return {
-    auto_print_kot: s.auto_print_kot === 'true',
+    auto_print_kot: s.auto_print_kot !== 'false',
     printer_use_unicode: s.printer_use_unicode === 'true',
     printer_arabic_shaping: s.printer_arabic_shaping === 'true',
     printer_trim_decimals: s.printer_trim_decimals === 'true',

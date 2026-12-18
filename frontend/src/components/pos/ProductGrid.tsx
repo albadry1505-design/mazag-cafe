@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useMemo, useRef } from 'react';
-import { Search, SlidersHorizontal, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react';
+import { Pin, Search, SlidersHorizontal, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 import type { Category, Product, ProductVariant } from '@/lib/types';
 import { useCartStore } from '@/store/cart';
 import { usePosSettingsStore, type ProductTileSize } from '@/store/pos-settings';
 import { nameToColor } from '@/lib/image-utils';
+import { getCategoryColorClasses } from '@/lib/category-colors';
 import TagBadge from './DietaryBadge';
 import { productNeedsCustomizer } from '@/lib/product-variants';
 import api from '@/lib/api';
@@ -40,22 +41,22 @@ const TILE_SIZE_STYLES: Record<
   }
 > = {
   small: {
-    gridSidebarOpen: 'grid-cols-6',
-    gridSidebarClosed: 'grid-cols-7',
-    gridGap: 'gap-2',
-    card: 'min-h-20 rounded-lg p-1.5',
-    imageBox: 'h-10 rounded-md mb-1.5',
+    gridSidebarOpen: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6',
+    gridSidebarClosed: 'grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-7',
+    gridGap: 'gap-2.5',
+    card: 'min-h-[116px] flex flex-col justify-between rounded-xl p-2',
+    imageBox: 'h-11 rounded-lg mb-2',
     initials: 'text-sm',
-    title: 'text-xs leading-tight',
+    title: 'text-xs font-semibold leading-snug',
     price: 'text-xs',
-    cartBadge: 'text-[10px] w-5 h-5 rounded-es-md',
+    cartBadge: 'text-[11px] w-5 h-5 rounded-es-lg',
     customizerSize: 13,
   },
   medium: {
     gridSidebarOpen: 'grid-cols-5',
     gridSidebarClosed: 'grid-cols-6',
     gridGap: 'gap-2.5',
-    card: 'min-h-24 rounded-xl p-2',
+    card: 'min-h-24 flex flex-col justify-between rounded-xl p-2',
     imageBox: 'h-14 rounded-lg mb-2',
     initials: 'text-lg',
     title: 'text-xs leading-snug',
@@ -67,7 +68,7 @@ const TILE_SIZE_STYLES: Record<
     gridSidebarOpen: 'grid-cols-4',
     gridSidebarClosed: 'grid-cols-5',
     gridGap: 'gap-3',
-    card: 'min-h-36 rounded-xl p-2.5',
+    card: 'min-h-36 flex flex-col justify-between rounded-xl p-2.5',
     imageBox: 'aspect-square rounded-lg mb-3',
     initials: 'text-2xl',
     title: 'text-sm leading-snug',
@@ -203,142 +204,6 @@ function isValidProductQuantity(product: Product, quantity: number): boolean {
   return step !== null && Math.abs(quantity / step - Math.round(quantity / step)) <= 1e-8;
 }
 
-const CATEGORY_COLORS: Record<
-  string,
-  {
-    bg: string;
-    text: string;
-    border: string;
-    activeBg: string;
-    activeText: string;
-  }
-> = {
-  red: {
-    bg: 'bg-red-50 dark:bg-red-950/40',
-    text: 'text-red-700 dark:text-red-300',
-    border: 'border-red-200 dark:border-red-800/40',
-    activeBg: 'bg-red-500',
-    activeText: 'text-white',
-  },
-  orange: {
-    bg: 'bg-orange-50 dark:bg-orange-950/40',
-    text: 'text-orange-700 dark:text-orange-300',
-    border: 'border-orange-200 dark:border-orange-800/40',
-    activeBg: 'bg-orange-500',
-    activeText: 'text-white',
-  },
-  amber: {
-    bg: 'bg-amber-50 dark:bg-amber-950/40',
-    text: 'text-amber-700 dark:text-amber-300',
-    border: 'border-amber-200 dark:border-amber-800/40',
-    activeBg: 'bg-amber-500',
-    activeText: 'text-white',
-  },
-  yellow: {
-    bg: 'bg-yellow-50 dark:bg-yellow-950/40',
-    text: 'text-yellow-700 dark:text-yellow-300',
-    border: 'border-yellow-200 dark:border-yellow-800/40',
-    activeBg: 'bg-yellow-500',
-    activeText: 'text-white',
-  },
-  lime: {
-    bg: 'bg-lime-50 dark:bg-lime-950/40',
-    text: 'text-lime-700 dark:text-lime-300',
-    border: 'border-lime-200 dark:border-lime-800/40',
-    activeBg: 'bg-lime-500',
-    activeText: 'text-white',
-  },
-  green: {
-    bg: 'bg-green-50 dark:bg-green-950/40',
-    text: 'text-green-700 dark:text-green-300',
-    border: 'border-green-200 dark:border-green-800/40',
-    activeBg: 'bg-green-500',
-    activeText: 'text-white',
-  },
-  emerald: {
-    bg: 'bg-emerald-50 dark:bg-emerald-950/40',
-    text: 'text-emerald-700 dark:text-emerald-300',
-    border: 'border-emerald-200 dark:border-emerald-800/40',
-    activeBg: 'bg-emerald-500',
-    activeText: 'text-white',
-  },
-  teal: {
-    bg: 'bg-teal-50 dark:bg-teal-950/40',
-    text: 'text-teal-700 dark:text-teal-300',
-    border: 'border-teal-200 dark:border-teal-800/40',
-    activeBg: 'bg-teal-500',
-    activeText: 'text-white',
-  },
-  cyan: {
-    bg: 'bg-cyan-50 dark:bg-cyan-950/40',
-    text: 'text-cyan-700 dark:text-cyan-300',
-    border: 'border-cyan-200 dark:border-cyan-800/40',
-    activeBg: 'bg-cyan-500',
-    activeText: 'text-white',
-  },
-  sky: {
-    bg: 'bg-sky-50 dark:bg-sky-950/40',
-    text: 'text-sky-700 dark:text-sky-300',
-    border: 'border-sky-200 dark:border-sky-800/40',
-    activeBg: 'bg-sky-500',
-    activeText: 'text-white',
-  },
-  blue: {
-    bg: 'bg-blue-50 dark:bg-blue-950/40',
-    text: 'text-blue-700 dark:text-blue-300',
-    border: 'border-blue-200 dark:border-blue-800/40',
-    activeBg: 'bg-blue-500',
-    activeText: 'text-white',
-  },
-  indigo: {
-    bg: 'bg-indigo-50 dark:bg-indigo-950/40',
-    text: 'text-indigo-700 dark:text-indigo-300',
-    border: 'border-indigo-200 dark:border-indigo-800/40',
-    activeBg: 'bg-indigo-500',
-    activeText: 'text-white',
-  },
-  violet: {
-    bg: 'bg-violet-50 dark:bg-violet-950/40',
-    text: 'text-violet-700 dark:text-violet-300',
-    border: 'border-violet-200 dark:border-violet-800/40',
-    activeBg: 'bg-violet-500',
-    activeText: 'text-white',
-  },
-  purple: {
-    bg: 'bg-purple-50 dark:bg-purple-950/40',
-    text: 'text-purple-700 dark:text-purple-300',
-    border: 'border-purple-200 dark:border-purple-800/40',
-    activeBg: 'bg-purple-500',
-    activeText: 'text-white',
-  },
-  fuchsia: {
-    bg: 'bg-fuchsia-50 dark:bg-fuchsia-950/40',
-    text: 'text-fuchsia-700 dark:text-fuchsia-300',
-    border: 'border-fuchsia-200 dark:border-fuchsia-800/40',
-    activeBg: 'bg-fuchsia-500',
-    activeText: 'text-white',
-  },
-  pink: {
-    bg: 'bg-pink-50 dark:bg-pink-950/40',
-    text: 'text-pink-700 dark:text-pink-300',
-    border: 'border-pink-200 dark:border-pink-800/40',
-    activeBg: 'bg-pink-500',
-    activeText: 'text-white',
-  },
-  rose: {
-    bg: 'bg-rose-50 dark:bg-rose-950/40',
-    text: 'text-rose-700 dark:text-rose-300',
-    border: 'border-rose-200 dark:border-rose-800/40',
-    activeBg: 'bg-rose-500',
-    activeText: 'text-white',
-  },
-};
-
-function getCategoryColorClasses(color: string | null | undefined) {
-  if (!color) return null;
-  return CATEGORY_COLORS[color.toLowerCase()] || null;
-}
-
 interface Props {
   categories: Category[];
   products: Product[];
@@ -348,6 +213,8 @@ interface Props {
   setSearch: (s: string) => void;
   currency: string;
   onProductClick: (product: Product, quantity: number) => void;
+  /** Opens the product customizer directly (e.g. from the sliders icon while Rush Mode 1-tap add is active). */
+  onCustomizeProduct?: (product: Product, quantity: number) => void;
   /** A scanned variant goes through the cart customizer, so required add-ons and sold-out gating still apply. */
   onScannedVariant: (product: Product, variant: ProductVariant, quantity: number) => void;
   sidebarOpen?: boolean;
@@ -361,9 +228,185 @@ interface Props {
   disabled?: boolean;
   /** Cashier-POS opt-in: measured collapsed category row with a toggle. */
   collapseCategories?: boolean;
+  /** Cashier-POS opt-in: hide horizontal category chips on md+ when sidebar owns categories. */
+  hideCategoriesOnDesktop?: boolean;
   categorySort?: PosCategorySort;
   itemSort?: PosItemSort;
 }
+
+interface ProductCardProps {
+  product: Product;
+  inCartQty: number;
+  disabled: boolean;
+  showProductImages: boolean;
+  tileStyle: (typeof TILE_SIZE_STYLES)[ProductTileSize];
+  isPinned: boolean;
+  onSelect: (product: Product) => void;
+  onCustomize?: (product: Product) => void;
+  onTogglePin: (productId: string) => void;
+  formatPrice: (amount: number) => string;
+  labels: {
+    outOfStock: string;
+    lowStock: string;
+    readyMadeNoKitchen: string;
+    customisable: string;
+    pinProduct: string;
+    unpinProduct: string;
+  };
+}
+
+const ProductCard = memo(function ProductCard({
+  product,
+  inCartQty,
+  disabled,
+  showProductImages,
+  tileStyle,
+  isPinned,
+  onSelect,
+  onCustomize,
+  onTogglePin,
+  formatPrice,
+  labels,
+}: ProductCardProps) {
+  const needsCustomizer = productNeedsCustomizer(product);
+  return (
+    <div className="group relative flex">
+      <button
+        data-testid="pos-product-card"
+        type="button"
+        disabled={disabled}
+        onClick={() => {
+          if (disabled) return;
+          onSelect(product);
+        }}
+        className={`${tileStyle.card} w-full bg-card border border-border hover:border-brand/40 active:border-brand active:bg-muted/40 hover:shadow-md transition-all text-start relative cursor-pointer overflow-hidden touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50 disabled:cursor-not-allowed`}
+      >
+        {!!product.track_inventory && (
+          <>
+            {product.stock_quantity <= 0 ? (
+              <span className="absolute top-2 start-2 bg-red-100 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[10px] font-bold px-2 py-0.5 rounded-full z-10 shadow-sm border border-red-200 dark:border-red-800/40 pointer-events-none">
+                {labels.outOfStock}
+              </span>
+            ) : product.stock_quantity <= (product.low_stock_threshold || 0) ? (
+              <span className="absolute top-2 start-2 bg-orange-100 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 text-[10px] font-bold px-2 py-0.5 rounded-full z-10 shadow-sm border border-orange-200 dark:border-orange-800/40 pointer-events-none">
+                {labels.lowStock}
+              </span>
+            ) : null}
+          </>
+        )}
+        {inCartQty > 0 && (
+          <span
+            className={`absolute top-0 end-0 bg-brand text-white ${tileStyle.cartBadge} flex items-center justify-center font-bold z-10`}
+          >
+            {inCartQty}
+          </span>
+        )}
+
+        <div className="w-full">
+          {showProductImages && (
+            <div className={`w-full ${tileStyle.imageBox} relative overflow-hidden`}>
+              {/* Always-visible background tile — no flash when image loads */}
+              <div
+                className="absolute inset-0 flex items-center justify-center"
+                style={{ backgroundColor: nameToColor(product.name) }}
+              >
+                <span className={`${tileStyle.initials} font-bold text-white/80`}>
+                  {product.name.substring(0, 2).toUpperCase()}
+                </span>
+              </div>
+
+              {/* Image overlays the tile when available */}
+              {product.has_image && (
+                <img
+                  src={`${api.defaults.baseURL}/products/${product.id}/image?t=${product.updated_at ? parseDbTimestamp(product.updated_at).getTime() : 0}`}
+                  alt={product.name}
+                  className="absolute inset-0 w-full h-full object-cover rounded-lg"
+                  onError={(e) => {
+                    (e.target as HTMLImageElement).style.display = 'none';
+                  }}
+                />
+              )}
+
+              {product.tags && product.tags.length > 0 && (
+                <span className="absolute bottom-1.5 end-1.5 z-10">
+                  <TagBadge tag={product.tags[0]} />
+                </span>
+              )}
+            </div>
+          )}
+
+          <h3 className={`font-medium text-foreground ${tileStyle.title} line-clamp-2`}>
+            {product.name}
+          </h3>
+          {product.requires_kitchen === false && (
+            <p className="text-[11px] text-muted-foreground leading-snug">
+              {labels.readyMadeNoKitchen}
+            </p>
+          )}
+        </div>
+        <div className="flex items-center justify-between w-full mt-1">
+          <p className={`text-brand font-bold ${tileStyle.price}`}>
+            {formatPrice(Number(product.price))}
+          </p>
+          <div className="flex items-center gap-1 shrink-0">
+            {!showProductImages && product.tags && product.tags.length > 0 && (
+              <TagBadge tag={product.tags[0]} />
+            )}
+            {needsCustomizer && (
+              <span
+                role={onCustomize ? 'button' : undefined}
+                tabIndex={onCustomize ? 0 : undefined}
+                onClick={
+                  onCustomize
+                    ? (e) => {
+                        e.stopPropagation();
+                        if (!disabled) onCustomize(product);
+                      }
+                    : undefined
+                }
+                onKeyDown={
+                  onCustomize
+                    ? (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (!disabled) onCustomize(product);
+                        }
+                      }
+                    : undefined
+                }
+                className={`touch-target -me-2 -my-2 rounded-lg text-muted-foreground ${
+                  onCustomize ? 'hover:bg-muted hover:text-brand' : ''
+                }`}
+                title={labels.customisable}
+                aria-label={labels.customisable}
+              >
+                <SlidersHorizontal size={tileStyle.customizerSize} />
+              </span>
+            )}
+          </div>
+        </div>
+      </button>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          onTogglePin(String(product.id));
+        }}
+        title={isPinned ? labels.unpinProduct : labels.pinProduct}
+        aria-label={isPinned ? labels.unpinProduct : labels.pinProduct}
+        aria-pressed={isPinned}
+        className={`absolute top-1.5 ${inCartQty > 0 ? 'end-6' : 'end-1.5'} z-20 flex h-6 w-6 items-center justify-center rounded-full border transition-opacity ${
+          isPinned
+            ? 'border-amber-400 bg-amber-50 text-amber-600 opacity-100 dark:border-amber-700 dark:bg-amber-950/70 dark:text-amber-400'
+            : 'border-border/80 bg-card/90 text-muted-foreground opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-foreground'
+        }`}
+      >
+        <Pin size={11} className={isPinned ? 'fill-current' : ''} />
+      </button>
+    </div>
+  );
+});
 
 export default function ProductGrid({
   categories,
@@ -373,6 +416,7 @@ export default function ProductGrid({
   search,
   setSearch,
   onProductClick,
+  onCustomizeProduct,
   onScannedVariant,
   sidebarOpen = true,
   cartQuantities: cartQuantitiesOverride,
@@ -383,14 +427,20 @@ export default function ProductGrid({
   searchPlaceholder,
   disabled = false,
   collapseCategories = false,
+  hideCategoriesOnDesktop = false,
   categorySort = 'saved',
   itemSort = 'saved',
 }: Props) {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cart = useCartStore();
-  const { showProductImages: showProductImagesSetting, productTileSize: productTileSizeSetting } =
-    usePosSettingsStore();
-  const showProductImages = showImages ?? showProductImagesSetting;
+  const {
+    showProductImages: showProductImagesSetting,
+    productTileSize: productTileSizeSetting,
+    rushMode,
+    pinnedProductIds,
+    togglePinnedProduct,
+  } = usePosSettingsStore();
+  const showProductImages = (showImages ?? showProductImagesSetting) && !rushMode;
   const tileStyle =
     productTileSizeSetting === 'medium' || productTileSizeSetting === 'large'
       ? TILE_SIZE_STYLES[productTileSizeSetting]
@@ -458,13 +508,66 @@ export default function ProductGrid({
 
   const sortedProducts = useMemo(() => sortProducts(products, itemSort), [products, itemSort]);
 
-  const filtered = sortedProducts.filter((p) => {
-    const matchCat =
-      filterCategoryId === null ||
-      (p.category_id != null && String(p.category_id) === filterCategoryId);
-    const matchSearch = !activeQuery || p.name.toLowerCase().includes(activeQuery.toLowerCase());
-    return matchCat && matchSearch;
-  });
+  const pinnedIdSet = useMemo(() => new Set(pinnedProductIds), [pinnedProductIds]);
+  const pinnedProducts = useMemo(() => {
+    if (pinnedProductIds.length === 0) return [];
+    const byId = new Map(products.map((p) => [String(p.id), p]));
+    const resolved: Product[] = [];
+    for (const id of pinnedProductIds) {
+      const found = byId.get(id);
+      if (found) resolved.push(found);
+    }
+    return resolved;
+  }, [pinnedProductIds, products]);
+
+  const parsedQty = parsedSearch?.quantity ?? 1;
+  const handleCardSelect = useCallback(
+    (product: Product) => {
+      if (!isValidProductQuantity(product, parsedQty)) {
+        toast.error(t('orderQuantityInvalid'));
+        return;
+      }
+      onProductClick(product, parsedQty);
+    },
+    [onProductClick, parsedQty, t],
+  );
+  const handleCardCustomize = useMemo(
+    () =>
+      onCustomizeProduct
+        ? (product: Product) => {
+            if (!isValidProductQuantity(product, parsedQty)) {
+              toast.error(t('orderQuantityInvalid'));
+              return;
+            }
+            onCustomizeProduct(product, parsedQty);
+          }
+        : undefined,
+    [onCustomizeProduct, parsedQty, t],
+  );
+  const cardLabels = useMemo(
+    () => ({
+      outOfStock: t('outOfStock'),
+      lowStock: t('lowStock'),
+      readyMadeNoKitchen: t('readyMadeNoKitchen'),
+      customisable: t('customisable'),
+      pinProduct: t('pinProduct'),
+      unpinProduct: t('unpinProduct'),
+    }),
+    [t],
+  );
+
+  const filtered = useMemo(
+    () =>
+      sortedProducts.filter((p) => {
+        const matchCat =
+          filterCategoryId === null ||
+          (p.category_id != null && String(p.category_id) === filterCategoryId);
+        const matchSearch =
+          !activeQuery || p.name.toLowerCase().includes(activeQuery.toLowerCase());
+        return matchCat && matchSearch;
+      }),
+    [sortedProducts, filterCategoryId, activeQuery],
+  );
 
   return (
     <div
@@ -472,7 +575,7 @@ export default function ProductGrid({
       className="flex-1 flex flex-col min-w-0 h-full overflow-hidden"
     >
       <div className="shrink-0 mb-3">
-        <div className="relative mb-2">
+        <div className={`relative ${hideCategoriesOnDesktop ? 'mb-2 md:mb-0' : 'mb-2'}`}>
           <Search
             size={16}
             className="absolute start-3 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
@@ -554,21 +657,23 @@ export default function ProductGrid({
             </kbd>
           )}
         </div>
-        <CategoryRow
-          className="pb-1"
-          collapse={collapseCategories}
-          categories={sortedCategories}
-          selectedCategory={activeRootId}
-          setSelectedCategory={setSelectedCategory}
-          allLabel={t('allCategories')}
-          resetKey={
-            collapseCategories
-              ? cart.customer?.id == null
-                ? null
-                : String(cart.customer.id)
-              : null
-          }
-        />
+        <div className={hideCategoriesOnDesktop ? 'md:hidden' : undefined}>
+          <CategoryRow
+            className="pb-1"
+            collapse={collapseCategories}
+            categories={sortedCategories}
+            selectedCategory={activeRootId}
+            setSelectedCategory={setSelectedCategory}
+            allLabel={t('allCategories')}
+            resetKey={
+              collapseCategories
+                ? cart.customer?.id == null
+                  ? null
+                  : String(cart.customer.id)
+                : null
+            }
+          />
+        </div>
         {activeSubcategories.length > 0 && (
           <div
             data-testid="pos-subcategory-row"
@@ -592,6 +697,41 @@ export default function ProductGrid({
         )}
       </div>
 
+      {/* Pinned Quick-Access Bar for peak-hour best sellers */}
+      {!activeQuery && pinnedProducts.length > 0 && (
+        <div
+          data-testid="pos-pinned-bar"
+          className="shrink-0 mb-2 flex items-center gap-1.5 overflow-x-auto pb-1"
+        >
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-amber-100 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+            <Pin size={11} className="fill-current" />
+            <span>{t('quickAccessPinned')}</span>
+          </span>
+          {pinnedProducts.map((product) => {
+            const inCartQty = cartQuantities.get(product.id) || 0;
+            return (
+              <button
+                key={`pinned-${product.id}`}
+                type="button"
+                disabled={disabled}
+                onClick={() => handleCardSelect(product)}
+                className="touch-target shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-amber-300/70 bg-amber-50/70 px-2.5 py-1.5 text-xs font-semibold text-foreground transition-colors hover:border-brand hover:bg-amber-100/70 active:scale-[0.98] dark:border-amber-800/60 dark:bg-amber-950/30 dark:hover:bg-amber-950/60 disabled:opacity-50"
+              >
+                <span className="max-w-36 truncate">{product.name}</span>
+                <span className="text-[11px] font-bold text-brand tabular-nums">
+                  {fmt(Number(product.price))}
+                </span>
+                {inCartQty > 0 && (
+                  <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-brand px-1 text-[10px] font-bold text-white tabular-nums">
+                    {inCartQty}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {/* min-h-0 overrides the content-based automatic minimum size, so a long
           catalog scrolls inside the grid instead of growing past the viewport. */}
       <div
@@ -601,106 +741,22 @@ export default function ProductGrid({
         <div
           className={`grid ${tileStyle.gridGap} ${gridClassName ?? (sidebarOpen ? tileStyle.gridSidebarOpen : tileStyle.gridSidebarClosed)}`}
         >
-          {filtered.map((product) => {
-            const inCartQty = cartQuantities.get(product.id) || 0;
-
-            return (
-              <button
-                key={product.id}
-                data-testid="pos-product-card"
-                type="button"
-                disabled={disabled}
-                onClick={() => {
-                  if (disabled) return;
-                  const quantity = parsedSearch?.quantity ?? 1;
-                  if (!validateSelectionQuantity(product, quantity)) return;
-                  onProductClick(product, quantity);
-                }}
-                className={`${tileStyle.card} bg-card border border-border hover:border-brand/40 active:border-brand active:bg-muted/40 hover:shadow-md transition-all text-start relative cursor-pointer overflow-hidden touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand disabled:opacity-50 disabled:cursor-not-allowed`}
-              >
-                {!!product.track_inventory && (
-                  <>
-                    {product.stock_quantity <= 0 ? (
-                      <span className="absolute top-2 start-2 bg-red-100 dark:bg-red-950/40 text-red-700 dark:text-red-300 text-[10px] font-bold px-2 py-0.5 rounded-full z-10 shadow-sm border border-red-200 dark:border-red-800/40 pointer-events-none">
-                        {t('outOfStock')}
-                      </span>
-                    ) : product.stock_quantity <= (product.low_stock_threshold || 0) ? (
-                      <span className="absolute top-2 start-2 bg-orange-100 dark:bg-orange-950/40 text-orange-700 dark:text-orange-300 text-[10px] font-bold px-2 py-0.5 rounded-full z-10 shadow-sm border border-orange-200 dark:border-orange-800/40 pointer-events-none">
-                        {t('lowStock')}
-                      </span>
-                    ) : null}
-                  </>
-                )}
-                {inCartQty > 0 && (
-                  <span
-                    className={`absolute top-0 end-0 bg-brand text-white ${tileStyle.cartBadge} flex items-center justify-center font-bold z-10`}
-                  >
-                    {inCartQty}
-                  </span>
-                )}
-
-                {showProductImages && (
-                  <div className={`w-full ${tileStyle.imageBox} relative overflow-hidden`}>
-                    {/* Always-visible background tile — no flash when image loads */}
-                    <div
-                      className="absolute inset-0 flex items-center justify-center"
-                      style={{ backgroundColor: nameToColor(product.name) }}
-                    >
-                      <span className={`${tileStyle.initials} font-bold text-white/80`}>
-                        {product.name.substring(0, 2).toUpperCase()}
-                      </span>
-                    </div>
-
-                    {/* Image overlays the tile when available */}
-                    {product.has_image && (
-                      <img
-                        src={`${api.defaults.baseURL}/products/${product.id}/image?t=${product.updated_at ? parseDbTimestamp(product.updated_at).getTime() : 0}`}
-                        alt={product.name}
-                        className="absolute inset-0 w-full h-full object-cover rounded-lg"
-                        onError={(e) => {
-                          (e.target as HTMLImageElement).style.display = 'none';
-                        }}
-                      />
-                    )}
-
-                    {product.tags && product.tags.length > 0 && (
-                      <span className="absolute bottom-1.5 end-1.5 z-10">
-                        <TagBadge tag={product.tags[0]} />
-                      </span>
-                    )}
-                  </div>
-                )}
-
-                <h3 className={`font-medium text-foreground ${tileStyle.title} line-clamp-2`}>
-                  {product.name}
-                </h3>
-                {product.requires_kitchen === false && (
-                  <p className="text-[11px] text-muted-foreground leading-snug">
-                    {t('readyMadeNoKitchen')}
-                  </p>
-                )}
-                <div className="flex items-center justify-between mt-1">
-                  <p className={`text-brand font-bold ${tileStyle.price}`}>
-                    {fmt(Number(product.price))}
-                  </p>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {!showProductImages && product.tags && product.tags.length > 0 && (
-                      <TagBadge tag={product.tags[0]} />
-                    )}
-                    {productNeedsCustomizer(product) && (
-                      <span
-                        className="touch-target -me-2 -my-2 rounded-lg text-muted-foreground"
-                        title={t('customisable')}
-                        aria-label={t('customisable')}
-                      >
-                        <SlidersHorizontal size={tileStyle.customizerSize} />
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </button>
-            );
-          })}
+          {filtered.map((product) => (
+            <ProductCard
+              key={product.id}
+              product={product}
+              inCartQty={cartQuantities.get(product.id) || 0}
+              disabled={disabled}
+              showProductImages={showProductImages}
+              tileStyle={tileStyle}
+              isPinned={pinnedIdSet.has(String(product.id))}
+              onSelect={handleCardSelect}
+              onCustomize={handleCardCustomize}
+              onTogglePin={togglePinnedProduct}
+              formatPrice={fmt}
+              labels={cardLabels}
+            />
+          ))}
         </div>
       </div>
     </div>

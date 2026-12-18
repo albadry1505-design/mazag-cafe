@@ -1747,7 +1747,7 @@ router.post(
             .get(Z_REPORT_LANGUAGE_POLICY_KEY) as { value?: string } | undefined
         )?.value,
       ) as ReceiptLanguagePolicy;
-      const zLanguages = resolveReceiptLanguages(zPolicy, languageRow?.value || 'en');
+      const zLanguages = resolveReceiptLanguages(zPolicy, languageRow?.value || 'ar');
       snapshot.__language = zLanguages[0];
       if (zLanguages[1]) snapshot.__additionalLanguage = zLanguages[1];
       // Resolve the default receipt printer server-side so the WebUSB branch

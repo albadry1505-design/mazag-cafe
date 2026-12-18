@@ -16,6 +16,7 @@ import { getHttpRequestSignal, trackHttpRequestWork } from '../shutdown';
 import * as whatsapp from '../services/whatsapp';
 import { parsePhoneE164 } from '../lib/phone';
 import { getOrdersWithItemsForBills } from './bills';
+import { sortTablesNaturally, type SortableTableLike } from '../../shared/table-sort';
 import {
   getShiftWindow,
   listPriceExceptions,
@@ -986,8 +987,9 @@ router.get('/tables', requirePermission('reports.view'), (req: Request, res: Res
     const db = getDatabase();
     const [start, end] = reportDayBounds(reportToday());
 
-    const tableStats = db
-      .prepare(`
+    const tableStats = sortTablesNaturally(
+      db
+        .prepare(`
       SELECT t.*,
         COUNT(DISTINCT o.id) as total_orders,
         COALESCE(SUM(o.total), 0) as total_revenue,
@@ -998,7 +1000,8 @@ router.get('/tables', requirePermission('reports.view'), (req: Request, res: Res
         AND o.status != 'cancelled'
       GROUP BY t.id
     `)
-      .all(start, end);
+        .all(start, end) as Array<SortableTableLike & Record<string, unknown>>,
+    );
 
     const tableUtilization = db
       .prepare(`

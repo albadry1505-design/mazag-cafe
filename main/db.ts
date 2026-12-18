@@ -10660,6 +10660,37 @@ export const MIGRATIONS: { version: number; name: string; up: () => void }[] = [
       insertSettingIfMissing('supabase_initial_backfill_done', '0');
     },
   },
+  {
+    version: 129,
+    name: 'add_telegram_admin_alerts',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS telegram_notification_outbox (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_key TEXT NOT NULL UNIQUE,
+          event_type TEXT NOT NULL,
+          order_id INTEGER DEFAULT NULL,
+          order_number TEXT DEFAULT NULL,
+          payload_json TEXT NOT NULL,
+          message_text TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed')),
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT DEFAULT NULL,
+          last_error TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+          updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_telegram_notification_outbox_pending
+          ON telegram_notification_outbox(status, next_attempt_at, id);
+      `);
+
+      insertSettingIfMissing('telegram_alerts_enabled', '0');
+      insertSettingIfMissing('telegram_bot_token', '');
+      insertSettingIfMissing('telegram_admin_chat_id', '');
+      insertSettingIfMissing('telegram_last_sent_at', '');
+      insertSettingIfMissing('telegram_last_error', '');
+    },
+  },
 ];
 
 export function backfillWhatsAppMessageAttempts(

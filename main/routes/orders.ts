@@ -86,6 +86,7 @@ import {
 import { notifyKdsUpdate, notifyOrderUpdated } from '../services/kds';
 import { isOrderPrepaid } from '../services/service-model';
 import { cloudSync } from '../services/cloud-sync';
+import { telegramAlerts } from '../services/telegram';
 import {
   validateOrderNotes,
   validateItemNotes,
@@ -3632,7 +3633,7 @@ router.patch(
 
       const nowStr = now();
 
-      const { updatedOrder, orderItems, table, changed } = withTxn(() => {
+      const { updatedOrder, orderItems, table, changed, telegramQueued } = withTxn(() => {
         const currentOrder = db
           .prepare('SELECT * FROM orders WHERE id = ?')
           .get(req.params.id) as any;
@@ -3751,6 +3752,7 @@ router.patch(
             orderItems: items,
             table: tableObj,
             changed: false,
+            telegramQueued: false,
           };
         }
 
@@ -4075,7 +4077,28 @@ router.patch(
           ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(updatedOrder.table_id) as any)
           : null;
         const table = tableRow2 ? { ...tableRow2, name: tableRow2.number } : null;
-        return { updatedOrder, orderItems, table, changed: true };
+        let telegramQueued = false;
+        if (status === 'cancelled') {
+          try {
+            telegramQueued = telegramAlerts.enqueueOrderCancelled(db, {
+              orderId: updatedOrder.id,
+              orderNumber: String(updatedOrder.order_number || updatedOrder.id),
+              orderType: String(updatedOrder.type || ''),
+              previousStatus: String(currentOrder.status || ''),
+              tableName: table?.name ?? null,
+              originalTotal: Number(currentOrder.total || 0),
+              items: orderItems,
+              actorUserId: authUser.userId,
+              approvedByUserId: approvedByUserId ?? null,
+              reason: typeof reason === 'string' ? reason : null,
+              cancelledAt: nowStr,
+              source: 'order_status',
+            });
+          } catch (err) {
+            console.warn('[Orders] Failed to enqueue Telegram cancellation alert:', err);
+          }
+        }
+        return { updatedOrder, orderItems, table, changed: true, telegramQueued };
       });
 
       if (changed) {
@@ -4084,6 +4107,9 @@ router.patch(
           notifyOrderUpdated();
         } else {
           notifyKdsUpdate();
+        }
+        if (telegramQueued) {
+          telegramAlerts.triggerFlush();
         }
       }
 
@@ -6312,6 +6338,7 @@ router.patch(
             items,
             orderCancelled: currentOrder.status === 'cancelled',
             eventType: null,
+            telegramQueued: false,
           };
         }
 
@@ -6579,6 +6606,35 @@ router.patch(
             .all(orderId)
             .map(parseItemJson) as any[],
         );
+        let telegramQueued = false;
+        if (orderCancelled) {
+          const tableRow = currentOrder.table_id
+            ? (db.prepare('SELECT number FROM tables WHERE id = ?').get(currentOrder.table_id) as
+                | { number?: string }
+                | undefined)
+            : undefined;
+          try {
+            telegramQueued = telegramAlerts.enqueueOrderCancelled(db, {
+              orderId: updatedOrder.id,
+              orderNumber: String(updatedOrder.order_number || updatedOrder.id),
+              orderType: String(currentOrder.type || ''),
+              previousStatus: String(currentOrder.status || ''),
+              tableName: tableRow?.number ?? null,
+              originalTotal: Number(currentOrder.total || 0),
+              items,
+              actorUserId: actorId,
+              approvedByUserId: approvedByUserId ?? null,
+              reason:
+                typeof reason === 'string' && reason.trim()
+                  ? reason.trim()
+                  : 'All items cancelled',
+              cancelledAt: updatedOrder.cancelled_at || now(),
+              source: 'last_item_cancel',
+            });
+          } catch (err) {
+            console.warn('[Orders] Failed to enqueue Telegram cancellation alert:', err);
+          }
+        }
         return {
           updatedOrder,
           items,
@@ -6588,6 +6644,7 @@ router.patch(
             : isItemVoid
               ? 'order.item_voided'
               : 'order.item_cancelled',
+          telegramQueued,
         };
       });
 
@@ -6597,6 +6654,9 @@ router.patch(
           notifyOrderUpdated();
         } else {
           notifyKdsUpdate();
+        }
+        if (result.orderCancelled && result.telegramQueued) {
+          telegramAlerts.triggerFlush();
         }
       }
       res.json({ order: { ...result.updatedOrder, items: result.items } });

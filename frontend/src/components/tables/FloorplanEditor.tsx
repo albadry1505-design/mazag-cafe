@@ -26,6 +26,7 @@ import { useTranslations } from 'use-intl';
 import { TABLE_STATUS_LABEL_KEYS } from '@/lib/i18n';
 import { TableTurnoverBadge } from '@/components/tables/TableTurnoverBadge';
 import { Ltr } from '@/components/layout/Ltr';
+import { compareTableLabels } from '@shared/table-sort';
 
 type XY = { x: number; y: number } | null;
 
@@ -337,7 +338,7 @@ export default function FloorplanEditor({
     const count = (f: string) => tables.filter((tb) => (tb.floor || '') === f).length;
     const named = [
       ...new Set(tables.map((tb) => tb.floor).filter((f): f is string => Boolean(f))),
-    ].sort((a, b) => count(b) - count(a) || a.localeCompare(b));
+    ].sort((a, b) => count(b) - count(a) || compareTableLabels(a, b));
     const hasUnassigned = tables.some((tb) => !tb.floor);
     return hasUnassigned ? [...named, ''] : named;
   }, [tables]);

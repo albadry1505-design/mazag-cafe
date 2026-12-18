@@ -9,6 +9,7 @@ export type SettingsTabValue =
   | 'kds'
   | 'server-app'
   | 'whatsapp'
+  | 'telegram'
   | 'qr-menu'
   | 'counters'
   | 'loyalty'
@@ -997,6 +998,10 @@ export const SETTINGS_SEARCH_CATALOG: readonly SettingsSearchEntry[] = [
       'customerMandatory',
       'enforcePhoneLength',
       'enforcePhoneLengthHint',
+      'autoPrefillCash',
+      'autoPrefillCashHint',
+      'quickReturnAfterPayment',
+      'quickReturnAfterPaymentHint',
       'autoLockLabel',
       'autoLockHint',
       'pos:scheduledOrdersTitle',
@@ -1011,6 +1016,14 @@ export const SETTINGS_SEARCH_CATALOG: readonly SettingsSearchEntry[] = [
       'validate phone digits',
       '10 digits',
       'customer selection',
+      'quick pay',
+      'fast checkout',
+      'auto prefill cash',
+      'quick return',
+      'skip done screen',
+      'دفع سريع',
+      'تعبئة النقد',
+      'العودة السريعة',
     ],
   },
   {
@@ -1377,6 +1390,29 @@ export const SETTINGS_SEARCH_CATALOG: readonly SettingsSearchEntry[] = [
       'pair whatsapp',
       'z-report whatsapp',
       'auto receipt whatsapp',
+    ],
+  },
+
+  // ─── Operations: Telegram (isAdmin) ─────────────────────────────────────────
+  {
+    id: 'telegram-alerts',
+    tab: 'telegram',
+    groupLabelKey: 'navGroupOperations',
+    tabLabelKey: 'tabTelegram',
+    titleKey: 'telegramAlerts',
+    hintKey: 'telegramAlertsHint',
+    extraKeys: ['tabTelegram'],
+    permission: 'isAdmin',
+    keywords: [
+      'telegram',
+      'telegram bot',
+      'admin alert',
+      'order cancelled notification',
+      'تيليجرام',
+      'تليجرام',
+      'تنبيهات الإدارة',
+      'إلغاء الطلب',
+      'حذف طلب',
     ],
   },
 

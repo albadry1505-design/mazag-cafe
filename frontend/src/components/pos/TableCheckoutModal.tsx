@@ -1,7 +1,16 @@
 'use client';
 
 import { useState, useEffect, useRef, useCallback } from 'react';
-import { X, ShoppingCart, Users, Printer, Loader2, ArrowRightLeft, Pencil } from 'lucide-react';
+import {
+  X,
+  ShoppingCart,
+  Users,
+  Printer,
+  Loader2,
+  ArrowRightLeft,
+  Pencil,
+  Banknote,
+} from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import TaxBreakdown from '@/components/pos/TaxBreakdown';
 import api from '@/lib/api';
@@ -32,7 +41,10 @@ interface Props {
   reservePrintWindow?: () => Window | null | undefined;
   canGenerateBill: boolean;
   canReadBills?: boolean;
+  canTakePayment?: boolean;
   onPayment: (bill: Bill, overridePin?: string) => void;
+  onQuickCashPay?: (order: Order) => Promise<void> | void;
+  quickPaying?: boolean;
   onAddCartToOrder?: (table: Table, order: Order) => void;
   onOrderMoved?: (result: { sourceTable: Table; targetTable: Table; order: Order }) => void;
   onRegisterDismissHandler?: (handler?: () => boolean) => void;
@@ -49,7 +61,10 @@ export default function TableCheckoutModal({
   reservePrintWindow,
   canGenerateBill,
   canReadBills = true,
+  canTakePayment = false,
   onPayment,
+  onQuickCashPay,
+  quickPaying = false,
   onAddCartToOrder,
   onOrderMoved,
   onRegisterDismissHandler,
@@ -103,6 +118,7 @@ export default function TableCheckoutModal({
         generating ||
         addingItems ||
         printingBill ||
+        quickPaying ||
         splitCheckSaving ||
         moveTableBusy ||
         moveTableBusyRef.current ||
@@ -574,40 +590,61 @@ export default function TableCheckoutModal({
                 </Button>
               </div>
             ) : splitBills.length === 0 ? (
-              // Cart empty - show both options
-              <div
-                className={`grid ${order.bill || canGenerateBill ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}
-              >
-                <Button
-                  variant="outline"
-                  className="rounded-xl bg-card dark:border-white/10"
-                  onClick={() => onAddItems(table, order)}
-                  disabled={generating || printingBill}
-                >
-                  {t('addItems')}
-                </Button>
-                {(order.bill || canGenerateBill) && (
+              // Cart empty - show quick cash + regular checkout options
+              <div className="space-y-2">
+                {canTakePayment && onQuickCashPay && (order.bill || canGenerateBill) && (
                   <Button
-                    variant="outline"
-                    onClick={handlePrintBill}
-                    disabled={generating || printingBill}
-                    className="rounded-xl bg-card font-medium dark:border-white/10"
+                    type="button"
+                    data-testid="table-quick-cash-pay-btn"
+                    onClick={() => void onQuickCashPay(order)}
+                    disabled={generating || printingBill || quickPaying}
+                    className="w-full min-h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-semibold shadow-xs"
                   >
-                    {printingBill ? (
-                      <Loader2 size={15} className="animate-spin me-1.5" />
+                    {quickPaying ? (
+                      <Loader2 size={16} className="animate-spin me-2" />
                     ) : (
-                      <Printer size={15} className="me-1.5" />
+                      <Banknote size={16} className="me-2" />
                     )}
-                    {tReceipt('printBill')}
+                    <span>
+                      {quickPaying ? t('quickCashPaying') : t('quickCashPay')} —{' '}
+                      {fmt(Number(order.bill ? order.bill.balance : order.total))}
+                    </span>
                   </Button>
                 )}
-                <Button
-                  onClick={handleCheckout}
-                  disabled={generating || printingBill}
-                  className={`rounded-xl font-semibold ${CHECKOUT_PRIMARY_CTA_CLASS}`}
+                <div
+                  className={`grid ${order.bill || canGenerateBill ? 'grid-cols-3' : 'grid-cols-2'} gap-2`}
                 >
-                  {generating ? t('generating') : t('checkout')}
-                </Button>
+                  <Button
+                    variant="outline"
+                    className="rounded-xl bg-card dark:border-white/10"
+                    onClick={() => onAddItems(table, order)}
+                    disabled={generating || printingBill || quickPaying}
+                  >
+                    {t('addItems')}
+                  </Button>
+                  {(order.bill || canGenerateBill) && (
+                    <Button
+                      variant="outline"
+                      onClick={handlePrintBill}
+                      disabled={generating || printingBill || quickPaying}
+                      className="rounded-xl bg-card font-medium dark:border-white/10"
+                    >
+                      {printingBill ? (
+                        <Loader2 size={15} className="animate-spin me-1.5" />
+                      ) : (
+                        <Printer size={15} className="me-1.5" />
+                      )}
+                      {tReceipt('printBill')}
+                    </Button>
+                  )}
+                  <Button
+                    onClick={handleCheckout}
+                    disabled={generating || printingBill || quickPaying}
+                    className={`rounded-xl font-semibold ${CHECKOUT_PRIMARY_CTA_CLASS}`}
+                  >
+                    {generating ? t('generating') : t('checkout')}
+                  </Button>
+                </div>
               </div>
             ) : null}
           </div>

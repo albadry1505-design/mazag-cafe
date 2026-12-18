@@ -3988,7 +3988,7 @@ export function formatStoredZReportWhatsAppMessage(
 ): string {
   const db = getDatabase();
   const maxChars = Math.max(256, Math.min(MAX_BODY_CHARS, options?.maxChars ?? MAX_BODY_CHARS));
-  const language = options?.language || getSettingValue('language') || 'en';
+  const language = options?.language || getSettingValue('language') || 'ar';
   const snapshot = tenantRegionalSnapshot();
   const locale = options?.locale || snapshot.locale || 'en-US';
   const preferences: LocalePreferences = options?.preferences ?? snapshot.preferences;

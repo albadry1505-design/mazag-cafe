@@ -126,7 +126,7 @@ export async function syncPrintPoliciesAtBootstrap(
   const kotPolicy = parsePolicy(tenant.kot_language_policy, 'kot') as KotLanguagePolicy;
   const uiLanguage = isLanguage(tenant.language)
     ? tenant.language
-    : (settingsStore.getState().language ?? 'en');
+    : (settingsStore.getState().language ?? 'ar');
   const receiptLanguages = resolveReceiptLanguages(
     receiptPolicy,
     uiLanguage,

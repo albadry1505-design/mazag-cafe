@@ -40,7 +40,7 @@ function resolveRegisteredLocale(parsed: Intl.Locale): Language | null {
 /** Detects user's preferred language from navigator.languages
  * using Intl.Locale, matching against registered selectable languages. */
 export function getBrowserLanguage(): Language {
-  if (typeof navigator === 'undefined') return 'en';
+  if (typeof navigator === 'undefined') return 'ar';
 
   const candidates = [
     ...(Array.isArray(navigator.languages) ? navigator.languages : []),
@@ -56,5 +56,5 @@ export function getBrowserLanguage(): Language {
     }
   }
 
-  return 'en';
+  return 'ar';
 }

@@ -965,7 +965,7 @@ export const usePrinterStore = create<PrinterState>()(
                 const rasterResult = await rasterizeKotDocument({
                   document: buildFrontendKotDocument(rasterOrder, {
                     items: rasterOrder.items,
-                    stationName: opts?.stationName ?? 'Kitchen',
+                    stationName: opts?.stationName ?? 'البار',
                     columns: layoutColumnsForTextSize(kotColumns, rasterKotTextSize),
                     language: kotLanguage,
                     showLargeOrderNumber: opts?.showLargeOrderNumber ?? hydratedLargeOrderNumber,
@@ -1052,7 +1052,7 @@ export const usePrinterStore = create<PrinterState>()(
             paperWidth,
             textSize: activeTextSize,
             language: kotLanguage,
-            stationName: opts?.stationName ?? 'Kitchen',
+            stationName: opts?.stationName ?? 'البار',
             timezone: tenantTimezone ?? opts?.timezone,
             showLargeOrderNumber: opts?.showLargeOrderNumber ?? hydratedLargeOrderNumber,
           });

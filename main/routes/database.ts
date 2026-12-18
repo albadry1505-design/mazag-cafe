@@ -69,6 +69,10 @@ const EXPORT_SETTINGS_REDACT = new Set([
   // Redact Supabase sync credentials and error strings.
   'supabase_sync_token',
   'supabase_last_error',
+  // Redact Telegram bot credentials and error strings.
+  'telegram_bot_token',
+  'telegram_admin_chat_id',
+  'telegram_last_error',
   ...GOOGLE_DRIVE_PRIVATE_SETTING_KEYS,
 ]);
 
@@ -81,6 +85,7 @@ const USER_REDACT_COLS = new Set(['password', 'pin', 'pin_hash']);
 const EXPORT_EXCLUDE_TABLES = new Set([
   'cloud_sync_outbox',
   'supabase_sync_outbox',
+  'telegram_notification_outbox',
   'support_ticket_outbox',
   'store_diagnostics_outbox',
   'diagnostics_hourly_aggregates',

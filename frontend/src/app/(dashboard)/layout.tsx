@@ -76,7 +76,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   // comment. Without this, isPos/isSettings silently miss in the built app
   // and POS falls back to page-level scroll instead of its own scroll panel.
   const pathname = normalizePathname(usePathname());
-  const isPos = pathname === '/pos' || pathname === '/kds';
+  const isPosPage = pathname === '/pos';
+  const isKdsPage = pathname === '/kds';
+  const isPos = isPosPage || isKdsPage;
   const isSettings = pathname === '/settings';
   // Sync printer status early so hardware and WebUSB reconnect before first print.
   usePrinterStatusSync();
@@ -104,11 +106,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {!isPos && <GlobalNotifications />}
             <div
               className={
-                isPos
-                  ? 'flex-1 min-h-0 flex flex-col overflow-hidden p-4'
-                  : isSettings
-                    ? 'flex-1 min-h-0 p-4 overflow-auto md:overflow-hidden min-w-0'
-                    : 'flex-1 p-4 overflow-auto min-w-0'
+                isPosPage
+                  ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+                  : isKdsPage
+                    ? 'flex-1 min-h-0 flex flex-col overflow-hidden p-4'
+                    : isSettings
+                      ? 'flex-1 min-h-0 p-4 overflow-auto md:overflow-hidden min-w-0'
+                      : 'flex-1 p-4 overflow-auto min-w-0'
               }
             >
               {children}

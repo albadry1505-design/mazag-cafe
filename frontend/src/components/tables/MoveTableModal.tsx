@@ -11,6 +11,7 @@ import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { TABLE_STATUS_LABEL_KEYS } from '@/lib/i18n-enums';
 import type { Table, Order } from '@/lib/types';
 import { Ltr } from '@/components/layout/Ltr';
+import { compareTableLabels, sortTablesNaturally } from '@shared/table-sort';
 
 interface MoveTableModalProps {
   sourceTable: Table;
@@ -93,13 +94,15 @@ export default function MoveTableModal({
     sourceTable.name || (sourceTable as unknown as { number?: string }).number || '';
 
   // Filter out source table and inactive tables
-  const candidateTables = tablesList.filter(
-    (tb) => tb.id !== sourceTable.id && tb.is_active !== false && (tb.is_active as unknown) !== 0,
+  const candidateTables = sortTablesNaturally(
+    tablesList.filter(
+      (tb) => tb.id !== sourceTable.id && tb.is_active !== false && (tb.is_active as unknown) !== 0,
+    ),
   );
 
   const floorValues = [
     ...new Set(candidateTables.filter((tb) => tb.floor?.trim()).map((tb) => tb.floor!.trim())),
-  ].sort((a, b) => a.localeCompare(b));
+  ].sort(compareTableLabels);
 
   const visibleTables =
     selectedFloor === 'all'

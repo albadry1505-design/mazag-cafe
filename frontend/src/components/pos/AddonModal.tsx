@@ -11,6 +11,7 @@ import { fractionalQuantityStep, roundToQuantityPrecision } from '@/lib/utils';
 import { addonStockCeiling, isAddonLowStock, isAddonSoldOut } from '@/lib/addon-inventory';
 import { activeVariants, isVariantSoldOut, selectDefaultVariant } from '@/lib/product-variants';
 import { cartVariantUnitPrice } from '@/lib/cart-price';
+import { usePosSettingsStore } from '@/store/pos-settings';
 import type { Product, Addon, AddonGroup, ProductVariant } from '@/lib/types';
 
 interface Props {
@@ -137,6 +138,10 @@ export default function AddonModal({
   };
 
   const groups = product.addon_groups || [];
+  const rushMode = usePosSettingsStore((s) => s.rushMode);
+  const activeGroups = groups.filter((g) => g.is_active !== false);
+  const canAutoAddOnVariantTap =
+    mode === 'add' && rushMode && activeGroups.length === 0 && step === null;
 
   const getGroupTotalQuantity = (groupId: string | number): number => {
     const list = selected[groupId] || [];
@@ -264,6 +269,11 @@ export default function AddonModal({
         <div className="flex-1 overflow-y-auto p-5 space-y-5">
           {variants.length > 0 && (
             <div role="radiogroup" aria-label={product.name}>
+              {canAutoAddOnVariantTap && (
+                <p className="mb-2 text-xs font-medium text-amber-600 dark:text-amber-400">
+                  {t('tapVariantQuickAdd')}
+                </p>
+              )}
               <div className="flex flex-wrap gap-2">
                 {variants.map((variant) => {
                   const soldOut = isVariantSoldOut(variant);
@@ -275,7 +285,13 @@ export default function AddonModal({
                       role="radio"
                       aria-checked={isSel}
                       disabled={soldOut}
-                      onClick={() => setSelectedVariantId(variant.id)}
+                      onClick={() => {
+                        setSelectedVariantId(variant.id);
+                        if (canAutoAddOnVariantTap && !soldOut) {
+                          onAdd(product, quantity, [], instructions.trim(), variant);
+                          onClose();
+                        }
+                      }}
                       className={`touch-target inline-flex items-center gap-2 rounded-full border px-3 py-2 text-sm transition-colors ${variantPillClassName(isSel, soldOut)}`}
                     >
                       <span className="font-medium text-foreground">{variant.name}</span>

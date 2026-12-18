@@ -1,14 +1,14 @@
-import en from './messages/en.json';
+import ar from './messages/ar.json';
 import { LANGUAGES, type Language } from './languages';
 
 export type Messages = Record<string, unknown>;
 
-/** Shared locale message loader and cache with bundled English cold-boot
+/** Shared locale message loader and cache with bundled Arabic cold-boot
  * fallback and deduplicated in-flight dynamic chunk fetches. */
 const messageCache = new Map<Language, Messages>();
 const inFlightPromises = new Map<Language, Promise<Messages>>();
 
-messageCache.set('en', en as Messages);
+messageCache.set('ar', ar as Messages);
 
 /** Synchronously cached messages for a language (undefined until loaded). */
 export function getCachedMessages(lang: Language): Messages | undefined {
@@ -21,7 +21,7 @@ export function isLocaleLoaded(lang: Language): boolean {
 }
 
 /** Loads and caches messages for a language, deduplicating in-flight
- * requests and falling back to English for unknown locales. */
+ * requests and falling back to Arabic for unknown locales. */
 export function loadLocaleMessages(lang: Language): Promise<Messages> {
   const cached = messageCache.get(lang);
   if (cached) return Promise.resolve(cached);
@@ -29,8 +29,8 @@ export function loadLocaleMessages(lang: Language): Promise<Messages> {
   const inFlight = inFlightPromises.get(lang);
   if (inFlight) return inFlight;
 
-  const config = LANGUAGES[lang] ?? LANGUAGES.en;
-  const promise = (config.load ? config.load() : Promise.resolve({ default: en })).then((mod) => {
+  const config = LANGUAGES[lang] ?? LANGUAGES.ar;
+  const promise = (config.load ? config.load() : Promise.resolve({ default: ar })).then((mod) => {
     const messages = (mod.default ?? mod) as Messages;
     messageCache.set(lang, messages);
     inFlightPromises.delete(lang);

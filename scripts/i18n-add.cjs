@@ -32,11 +32,11 @@ try {
 
 const root = path.resolve(__dirname, '..');
 const messagesDir = path.join(root, 'frontend', 'src', 'lib', 'i18n', 'messages');
-const source = path.join(messagesDir, 'en.json');
+const source = path.join(messagesDir, 'ar.json');
 const target = path.join(messagesDir, `${code}.json`);
 
 if (!fs.existsSync(source)) {
-  console.error(`English source messages are missing: ${path.relative(root, source)}`);
+  console.error(`Arabic source messages are missing: ${path.relative(root, source)}`);
   process.exit(1);
 }
 
@@ -53,7 +53,7 @@ try {
   process.exit(1);
 }
 
-console.log(`Created ${path.relative(root, target)} from the English canonical schema.`);
+console.log(`Created ${path.relative(root, target)} from the Arabic canonical schema.`);
 console.log('Next steps:');
 console.log(`  1. Add a "${code}" entry to frontend/src/lib/i18n/languages.ts (locale, nativeName, direction, selectable, and dynamic load()).`);
 console.log(`  2. Translate every leaf in frontend/src/lib/i18n/messages/${code}.json while preserving ICU arguments and tags.`);

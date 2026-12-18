@@ -133,7 +133,7 @@ export function itemRows(
   prefix: string,
   locale: string = 'en-US',
   trimDecimals: boolean = false,
-  _language: string = 'en',
+  _language: string = 'ar',
   fractionDigits: number = 2,
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
@@ -207,7 +207,7 @@ export function addonRows(
   prefix: string,
   locale: string = 'en-US',
   trimDecimals: boolean = false,
-  _language: string = 'en',
+  _language: string = 'ar',
   fractionDigits: number = 2,
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
@@ -259,7 +259,7 @@ export function financialRows(
   label: string,
   value: string,
   cols: number,
-  _language: string = 'en',
+  _language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
   const trimmedStartValue = String(value ?? '').trimStart();
@@ -292,7 +292,7 @@ export function taxBreakdownRows(
   rate: number | string | null | undefined,
   value: string,
   cols: number,
-  language: string = 'en',
+  language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string[] {
   const hasRate = rate !== null && rate !== undefined && String(rate).trim() !== '';
@@ -406,7 +406,7 @@ export function rightAlign(text: string, width: number = 24): string {
 export function truncate(
   text: string,
   length: number,
-  _language: string = 'en',
+  _language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string {
   const normalizedText = normalizeThermalText(text, capabilities);
@@ -425,7 +425,7 @@ export function truncateShapedLine(
   text: string,
   length: number,
   arabicShaping: boolean,
-  language: string = 'en',
+  language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): string {
   const normalizedText = normalizeThermalText(text, capabilities);
@@ -439,7 +439,7 @@ export function pushWrappedShapedLine(
   text: string,
   cols: number,
   arabicShaping: boolean,
-  language: string = 'en',
+  language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
   formatLine: (line: string, index: number) => string = (line) => line,
 ): void {
@@ -456,7 +456,7 @@ export function pushWrappedShapedLine(
 }
 
 export function normalizePrintLanguage(language?: string): string {
-  return language && isGeneratedPrintLanguage(language) ? language : 'en';
+  return language && isGeneratedPrintLanguage(language) ? language : 'ar';
 }
 
 export function wrapText(text: string, cols: number): string[] {
@@ -467,7 +467,7 @@ export function pushWrapped(
   lines: string[],
   text: string,
   cols: number,
-  _language: string = 'en',
+  _language: string = 'ar',
   capabilities?: ThermalPrinterCapabilities,
 ): void {
   const normalized = normalizeThermalText(text, capabilities);

@@ -42,7 +42,7 @@ export function resolveKotTicketLanguage(language?: Language): Language {
       uiLanguage,
     ) as Language;
   } catch {
-    return 'en';
+    return 'ar';
   }
 }
 
@@ -53,8 +53,8 @@ export async function resolveReadyKotTicketLanguage(language?: Language): Promis
   return resolveKotTicketLanguage();
 }
 function translatorFor(lang: Language): (key: string) => string {
-  const locale = LANGUAGES[lang]?.locale ?? 'en';
-  const messages = getCachedMessages(lang) ?? getCachedMessages('en') ?? {};
+  const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
+  const messages = getCachedMessages(lang) ?? getCachedMessages('ar') ?? {};
   return createTranslator({ locale, messages }) as unknown as (key: string) => string;
 }
 
@@ -147,7 +147,7 @@ const KOT_FONT_STACKS_BY_SCRIPT: Record<string, string> = {
 
 /** Script-keyed KOT font stack for a language, falling back to the Latin stack. */
 export function kotFontStackForLanguage(lang: Language): string {
-  const script = new Intl.Locale(LANGUAGES[lang]?.locale ?? 'en').maximize().script;
+  const script = new Intl.Locale(LANGUAGES[lang]?.locale ?? 'ar-SA').maximize().script;
   return KOT_FONT_STACKS_BY_SCRIPT[script ?? ''] ?? KOT_FONT_STACKS_BY_SCRIPT.Latn;
 }
 
@@ -186,7 +186,7 @@ export function generateKotHtml(order: Order, opts: KotWebPrintOptions = {}): st
           : '16px';
   const padding = paperWidth === 58 ? '4px' : '6px';
   const paperWidthCss = paperWidth === 58 ? '58mm' : '80mm';
-  const locale = LANGUAGES[lang]?.locale ?? 'en-US';
+  const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
   const fontFamily = kotFontStackForLanguage(lang);
 
   // Header facts annotated by the direction kernel.

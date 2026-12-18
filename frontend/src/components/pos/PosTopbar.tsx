@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import PrinterStatus from './PrinterStatus';
 import CustomerSearch from './CustomerSearch';
 import CustomerTopItems from './CustomerTopItems';
@@ -14,7 +15,9 @@ import {
   Lock,
   Printer,
   Store,
+  UserSearch,
   UtensilsCrossed,
+  Zap,
 } from 'lucide-react';
 import {
   DropdownMenu,
@@ -25,6 +28,8 @@ import {
 import type { Product, Counter } from '@/lib/types';
 import { useTranslations } from 'use-intl';
 import { useAuthStore } from '@/store/auth';
+import { useCartStore } from '@/store/cart';
+import { usePosSettingsStore } from '@/store/pos-settings';
 
 interface Props {
   products: Product[];
@@ -55,6 +60,8 @@ interface Props {
   paymentQueueCount?: number;
   paymentQueueBlockedCount?: number;
   onShowPaymentQueue?: () => void;
+  rushMode?: boolean;
+  onToggleRushMode?: () => void;
 }
 
 export default function PosTopbar({
@@ -86,12 +93,28 @@ export default function PosTopbar({
   paymentQueueCount = 0,
   paymentQueueBlockedCount = 0,
   onShowPaymentQueue,
+  rushMode = false,
+  onToggleRushMode,
 }: Props) {
   const t = useTranslations('pos');
   const tSettings = useTranslations('settings');
   const tDashboard = useTranslations('dashboard');
   const tProducts = useTranslations('products');
   const lock = useAuthStore((s) => s.lock);
+  const hasCustomer = useCartStore((s) => Boolean(s.customer));
+  const customerMandatory = usePosSettingsStore((s) => s.customerMandatory);
+  const [customerExpandedInRush, setCustomerExpandedInRush] = useState(false);
+
+  const showFullCustomerSearch =
+    !rushMode || customerMandatory || hasCustomer || customerExpandedInRush;
+  const showScheduledButton =
+    (scheduledOrdersEnabled || scheduledOrderCount > 0 || blockedScheduledCount > 0) &&
+    onShowScheduledOrders &&
+    (!rushMode || scheduledOrderCount > 0 || blockedScheduledCount > 0);
+  const showPaymentQueueButton =
+    multiCounterEnabled &&
+    onShowPaymentQueue &&
+    (!rushMode || paymentQueueCount > 0 || paymentQueueBlockedCount > 0);
 
   return (
     // Identity/search first, the action buttons end-aligned next to it, and the
@@ -99,10 +122,44 @@ export default function PosTopbar({
     <div className="flex flex-col gap-1.5 border-b bg-card shrink-0 px-3 py-2 sm:px-4 sm:py-2.5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <div className="flex-1 min-w-0">
-          <CustomerSearch variant="topbar" onModalOpenChange={onCustomerModalOpenChange} />
+          {showFullCustomerSearch ? (
+            <CustomerSearch variant="topbar" onModalOpenChange={onCustomerModalOpenChange} />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setCustomerExpandedInRush(true)}
+              data-testid="pos-rush-customer-expand"
+              className="touch-target inline-flex items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+              title={t('customer')}
+            >
+              <UserSearch size={16} />
+              <span className="hidden sm:inline">{t('customer')}</span>
+            </button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">
+          {onToggleRushMode && (
+            <button
+              type="button"
+              onClick={() => {
+                if (rushMode) setCustomerExpandedInRush(false);
+                onToggleRushMode();
+              }}
+              data-testid="pos-rush-mode-toggle"
+              aria-pressed={rushMode}
+              className={`touch-target shrink-0 gap-1.5 rounded-lg border px-2.5 text-sm font-semibold transition-colors whitespace-nowrap ${
+                rushMode
+                  ? 'border-amber-500 bg-amber-500 text-white hover:bg-amber-600 shadow-xs'
+                  : 'border-border bg-card text-foreground hover:bg-muted active:bg-muted'
+              }`}
+              title={rushMode ? t('rushModeActiveHint') : t('rushModeHint')}
+              aria-label={t('rushMode')}
+            >
+              <Zap size={15} className={rushMode ? 'fill-current' : 'text-amber-500'} />
+              <span className="hidden sm:inline">{t('rushMode')}</span>
+            </button>
+          )}
           {showTableButton && (
             <button
               type="button"
@@ -125,8 +182,7 @@ export default function PosTopbar({
             </button>
           )}
 
-          {(scheduledOrdersEnabled || scheduledOrderCount > 0 || blockedScheduledCount > 0) &&
-            onShowScheduledOrders && (
+          {showScheduledButton && (
               <button
                 type="button"
                 onClick={onShowScheduledOrders}
@@ -158,7 +214,7 @@ export default function PosTopbar({
               </button>
             )}
 
-          {multiCounterEnabled && onShowPaymentQueue && (
+          {showPaymentQueueButton && (
             <button
               type="button"
               onClick={onShowPaymentQueue}

@@ -366,15 +366,15 @@ async function run() {
         darkBrandLight = decl.value;
       });
     });
-    assert.equal(themeBrandColor, '#3248FF', 'parsed globals.css @theme defines --color-brand');
+    assert.equal(themeBrandColor, '#b45309', 'parsed globals.css @theme defines --color-brand');
     assert.equal(
       themeBrandLight,
-      '#e8ebff',
+      '#fef3c7',
       'parsed globals.css @theme defines --color-brand-light',
     );
     assert.equal(
       darkBrandLight,
-      'oklch(0.20 0.03 270)',
+      'oklch(0.24 0.04 55)',
       'parsed globals.css .dark overrides --color-brand-light for dark:bg-[var(--color-brand-light)]',
     );
     assert.equal(

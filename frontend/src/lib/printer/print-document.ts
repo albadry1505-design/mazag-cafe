@@ -65,13 +65,13 @@ function maskPhoneOnReceipt(phone: string): string {
   return 'x'.repeat(phone.length - 4) + phone.slice(-4);
 }
 
-/** Resolve the active UI language, falling back to `en` outside the client store. */
+/** Resolve the active UI language, falling back to `ar` outside the client store. */
 export function resolveActiveUiLanguage(language?: Language): Language {
   if (language) return language;
   try {
     return usePosSettingsStore.getState().language;
   } catch {
-    return 'en';
+    return 'ar';
   }
 }
 
@@ -82,7 +82,7 @@ export function resolveBillPrintLanguages(uiLanguage?: Language): ResolvedPrintL
     const stored = usePosSettingsStore.getState().billLanguagePolicy;
     if (stored) policy = stored;
   } catch {
-    // Outside the client store (tests/SSR): inherit → English.
+    // Outside the client store (tests/SSR): inherit → Arabic.
   }
   return resolveReceiptLanguages(policy, resolveActiveUiLanguage(uiLanguage));
 }
@@ -101,8 +101,8 @@ function translatorFor(language: Language | string): ((key: string) => string) |
     ? (language as Language)
     : null;
   if (!lang) return null;
-  const locale = LANGUAGES[lang]?.locale ?? 'en';
-  const messages = getCachedMessages(lang) ?? getCachedMessages('en') ?? null;
+  const locale = LANGUAGES[lang]?.locale ?? 'ar-SA';
+  const messages = getCachedMessages(lang) ?? getCachedMessages('ar') ?? null;
   if (!messages) return null;
   // `createTranslator` resolves dotted keys against the whole message tree;
   // the cached messages are untyped, so the translator accepts any key here.
@@ -116,7 +116,7 @@ export const printLabelResolver: LabelResolver = (conceptId: string, language: s
     const resolved = primary(conceptId);
     if (resolved !== conceptId) return resolved;
   }
-  const fallback = translatorFor('en');
+  const fallback = translatorFor('ar');
   return fallback ? fallback(conceptId) : conceptId;
 };
 
@@ -280,7 +280,7 @@ export function buildBillPrintContext(opts: {
     columns: opts.columns ?? 42,
     languages: opts.languages,
     baseDirection: baseDirectionFor(opts.languages),
-    locale: LANGUAGES[opts.languages[0] as Language]?.locale ?? country?.locale ?? 'en-US',
+    locale: LANGUAGES[opts.languages[0] as Language]?.locale ?? country?.locale ?? 'ar-SA',
     currency,
     currencySymbol: getCurrencySymbol(currency, country?.locale ?? 'en-US'),
     trimDecimals: opts.trimDecimals === true,
@@ -401,7 +401,7 @@ export function buildFrontendKotDocument(
     columns: opts.columns,
     languages,
     baseDirection: baseDirectionFor(languages),
-    locale: LANGUAGES[opts.language as Language]?.locale ?? 'en-US',
+    locale: LANGUAGES[opts.language as Language]?.locale ?? 'ar-SA',
     currency: '',
     currencySymbol: '',
     trimDecimals: false,

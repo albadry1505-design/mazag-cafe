@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import {
@@ -17,7 +17,9 @@ import {
   UserCircle,
   MessageCircle,
   LifeBuoy,
+  ChevronLeft,
   ChevronUp,
+  LayoutGrid,
   Sun,
   Moon,
   Monitor,
@@ -35,8 +37,12 @@ import {
   useCloudAttentionStore,
 } from '@/store/cloud-attention';
 import { usePosSettingsStore } from '@/store/pos-settings';
+import { usePosCategoriesStore } from '@/store/pos-categories';
 import { getLandingPage } from '@/components/layout/AuthGuard';
 import api from '@/lib/api';
+import { normalizePathname } from '@/lib/utils';
+import { sortCategories } from '@/lib/pos-sort';
+import { getSidebarCategoryColorClasses } from '@/lib/category-colors';
 import { useConfirm } from '@/hooks/use-confirm';
 import { useThemeModeToggle } from '@/hooks/useThemeModeToggle';
 import type { PermissionId } from '@shared/permissions';
@@ -241,6 +247,38 @@ export default function AppSidebar() {
     return permitted && (item.businessTypes === null || item.businessTypes.includes(businessType));
   });
   const homeHref = getLandingPage(currentTenant);
+  const isPosPage = normalizePathname(pathname) === '/pos';
+  const {
+    categories: posCategories,
+    selectedCategory: posSelectedCategory,
+    setSelectedCategory: setPosSelectedCategory,
+    categorySort: posCategorySort,
+    sidebarView: posSidebarView,
+    setSidebarView: setPosSidebarView,
+  } = usePosCategoriesStore();
+  const isPosCategoriesMode = isPosPage && posSidebarView === 'categories';
+
+  const posCategoryById = useMemo(
+    () => new Map(posCategories.map((cat) => [String(cat.id), cat])),
+    [posCategories],
+  );
+  const posSortedRootCategories = useMemo(
+    () =>
+      sortCategories(
+        posCategories.filter((cat) => cat.is_active !== false && !cat.parent_id),
+        posCategorySort,
+      ),
+    [posCategories, posCategorySort],
+  );
+  const posSelectedCategoryObj = posSelectedCategory
+    ? posCategoryById.get(String(posSelectedCategory))
+    : null;
+  const posActiveRootId = posSelectedCategoryObj
+    ? posSelectedCategoryObj.parent_id &&
+      posCategoryById.has(String(posSelectedCategoryObj.parent_id))
+      ? String(posSelectedCategoryObj.parent_id)
+      : String(posSelectedCategoryObj.id)
+    : posSelectedCategory;
 
   useEffect(() => {
     if (!currentTenant) return;
@@ -278,72 +316,177 @@ export default function AppSidebar() {
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton size="lg" asChild>
-              <Link href={homeHref}>
-                <div className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-md overflow-hidden">
-                  <img
-                    src="/logo.svg"
-                    alt={tCommon('logoAlt')}
-                    className="size-8 object-contain"
-                  />
-                </div>
-                <div className="flex flex-col gap-0.5 min-w-0 leading-none">
-                  <span className="font-semibold truncate">
-                    {currentTenant?.business_name || tCommon('brandName')}
+            {isPosCategoriesMode ? (
+              <SidebarMenuButton
+                type="button"
+                size="lg"
+                data-testid="pos-sidebar-back-to-menu"
+                onClick={() => setPosSidebarView('menu')}
+                tooltip={tPos('backToMainMenu')}
+                className="h-auto rounded-xl border border-sidebar-border/80 bg-sidebar-accent/40 hover:bg-sidebar-accent/70 px-3 py-2.5 transition-colors group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-2!"
+              >
+                <ChevronLeft className="size-4 shrink-0 text-amber-500 rtl-flip" />
+                <div className="flex flex-col gap-0.5 min-w-0 leading-none text-start group-data-[collapsible=icon]:hidden">
+                  <span className="text-sm font-bold text-amber-500 leading-tight truncate">
+                    {tPos('backToMainMenu')}
+                  </span>
+                  <span className="text-xs text-muted-foreground leading-tight truncate">
+                    {t('pos')}
                   </span>
                 </div>
-              </Link>
-            </SidebarMenuButton>
+              </SidebarMenuButton>
+            ) : (
+              <SidebarMenuButton size="lg" asChild>
+                <Link href={homeHref}>
+                  <div className="flex aspect-square size-8 shrink-0 items-center justify-center rounded-md overflow-hidden">
+                    <img
+                      src="/logo.svg"
+                      alt={tCommon('logoAlt')}
+                      className="size-8 object-contain"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-0.5 min-w-0 leading-none">
+                    <span className="font-semibold truncate">
+                      {currentTenant?.business_name || tCommon('brandName')}
+                    </span>
+                  </div>
+                </Link>
+              </SidebarMenuButton>
+            )}
           </SidebarMenuItem>
         </SidebarMenu>
       </SidebarHeader>
 
       <SidebarContent>
-        <SidebarGroup>
-          <SidebarGroupContent>
-            <nav aria-label={tCommon('menu')}>
-              <SidebarMenu>
-                {navItems.map((item) => {
-                  const [hrefPath, hrefQuery] = item.href.split('?');
-                  const isActive =
-                    !hrefQuery && (pathname === hrefPath || pathname?.startsWith(hrefPath + '/'));
+        {isPosCategoriesMode ? (
+          <div className="flex flex-col min-h-0 flex-1">
+            <div className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground group-data-[collapsible=icon]:hidden">
+              {tPos('categoriesHeading')} ({posSortedRootCategories.length})
+            </div>
+            <div
+              data-testid="pos-sidebar-categories"
+              className="flex flex-col gap-1.5 px-2 pb-2 group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:px-1.5"
+            >
+              <button
+                type="button"
+                onClick={() => {
+                  setPosSelectedCategory(null);
+                  closeMobile();
+                }}
+                title={tPos('allCategories')}
+                className={`w-full text-center truncate rounded-lg px-3 py-2 text-sm font-semibold border transition-all cursor-pointer group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:text-xs ${
+                  !posActiveRootId
+                    ? 'bg-brand dark:bg-amber-600 text-white border-brand dark:border-amber-500 shadow-sm'
+                    : 'bg-card text-foreground border-border hover:bg-muted dark:bg-zinc-800/80 dark:text-zinc-100 dark:border-zinc-700/60 dark:hover:bg-zinc-700/80'
+                }`}
+              >
+                <span className="group-data-[collapsible=icon]:hidden">
+                  {tPos('allCategories')}
+                </span>
+                <span className="hidden group-data-[collapsible=icon]:inline">
+                  {tPos('allCategories').substring(0, 2)}
+                </span>
+              </button>
+              {posSortedRootCategories
+                .filter((cat) => cat.id != null)
+                .map((cat) => {
+                  const isSelected =
+                    posActiveRootId != null && String(posActiveRootId) === String(cat.id);
+                  const colorClasses = getSidebarCategoryColorClasses(cat.color);
                   return (
-                    <SidebarMenuItem key={item.href}>
-                      <SidebarMenuButton asChild isActive={isActive} tooltip={t(item.labelKey)}>
-                        <Link
-                          href={item.href}
-                          onClick={closeMobile}
-                          aria-describedby={
-                            item.href === '/settings' && settingsNeedsAttention
-                              ? settingsAttentionDescId
-                              : undefined
-                          }
-                        >
-                          <span className="relative flex size-4 shrink-0 items-center justify-center">
-                            <item.icon className="size-4 shrink-0" />
-                            {item.href === '/settings' && settingsNeedsAttention && (
-                              <span
-                                data-testid="sidebar-settings-attention"
-                                aria-hidden="true"
-                                className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-sidebar"
-                              />
-                            )}
-                          </span>
-                          <span>{t(item.labelKey)}</span>
-                        </Link>
-                      </SidebarMenuButton>
-                      {item.href === '/settings' && settingsNeedsAttention && (
-                        <span id={settingsAttentionDescId} className="sr-only">
-                          Action required
-                        </span>
-                      )}
-                    </SidebarMenuItem>
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => {
+                        setPosSelectedCategory(String(cat.id));
+                        closeMobile();
+                      }}
+                      title={cat.name}
+                      className={`w-full text-center truncate rounded-lg px-3 py-2 text-sm font-semibold border transition-all cursor-pointer group-data-[collapsible=icon]:size-8 group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:flex group-data-[collapsible=icon]:items-center group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:text-xs ${
+                        isSelected
+                          ? `${colorClasses.activeBg} ${colorClasses.activeText} ${colorClasses.activeBorder}`
+                          : `${colorClasses.bg} ${colorClasses.text} ${colorClasses.border}`
+                      }`}
+                    >
+                      <span className="group-data-[collapsible=icon]:hidden">{cat.name}</span>
+                      <span className="hidden group-data-[collapsible=icon]:inline">
+                        {cat.name.substring(0, 2)}
+                      </span>
+                    </button>
                   );
                 })}
-              </SidebarMenu>
-            </nav>
-          </SidebarGroupContent>
-        </SidebarGroup>
+            </div>
+          </div>
+        ) : (
+          <SidebarGroup>
+            <SidebarGroupContent>
+              {isPosPage && (
+                <div className="mb-1.5">
+                  <SidebarMenu>
+                    <SidebarMenuItem>
+                      <SidebarMenuButton
+                        type="button"
+                        data-testid="pos-sidebar-back-to-categories"
+                        onClick={() => setPosSidebarView('categories')}
+                        tooltip={tPos('backToCategories')}
+                        className="bg-amber-500/10 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 font-semibold"
+                      >
+                        <LayoutGrid className="size-4 shrink-0" />
+                        <span>{tPos('backToCategories')}</span>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  </SidebarMenu>
+                </div>
+              )}
+              <nav aria-label={tCommon('menu')}>
+                <SidebarMenu>
+                  {navItems.map((item) => {
+                    const [hrefPath, hrefQuery] = item.href.split('?');
+                    const isActive =
+                      !hrefQuery && (pathname === hrefPath || pathname?.startsWith(hrefPath + '/'));
+                    return (
+                      <SidebarMenuItem key={item.href}>
+                        <SidebarMenuButton asChild isActive={isActive} tooltip={t(item.labelKey)}>
+                          <Link
+                            href={item.href}
+                            onClick={() => {
+                              if (isPosPage && item.href === '/pos') {
+                                setPosSidebarView('categories');
+                              }
+                              closeMobile();
+                            }}
+                            aria-describedby={
+                              item.href === '/settings' && settingsNeedsAttention
+                                ? settingsAttentionDescId
+                                : undefined
+                            }
+                          >
+                            <span className="relative flex size-4 shrink-0 items-center justify-center">
+                              <item.icon className="size-4 shrink-0" />
+                              {item.href === '/settings' && settingsNeedsAttention && (
+                                <span
+                                  data-testid="sidebar-settings-attention"
+                                  aria-hidden="true"
+                                  className="absolute -end-1 -top-1 h-2 w-2 rounded-full bg-red-500 ring-2 ring-sidebar"
+                                />
+                              )}
+                            </span>
+                            <span>{t(item.labelKey)}</span>
+                          </Link>
+                        </SidebarMenuButton>
+                        {item.href === '/settings' && settingsNeedsAttention && (
+                          <span id={settingsAttentionDescId} className="sr-only">
+                            Action required
+                          </span>
+                        )}
+                      </SidebarMenuItem>
+                    );
+                  })}
+                </SidebarMenu>
+              </nav>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        )}
       </SidebarContent>
 
       <SidebarFooter>

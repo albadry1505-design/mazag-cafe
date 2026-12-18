@@ -18,6 +18,7 @@ import {
   StickyNote,
   CalendarClock,
   CreditCard,
+  Banknote,
   ChevronRight,
   X,
 } from 'lucide-react';
@@ -50,6 +51,8 @@ interface Props {
   currency: string;
   submitting: boolean;
   onPlaceOrder: () => void;
+  onQuickCashPay?: () => void;
+  canQuickCashPay?: boolean;
   onSendToPayment?: () => void;
   onOpenPaymentQueue?: () => void;
   counterRole?: 'ordering' | 'payment' | 'combined' | null;
@@ -215,6 +218,8 @@ export default function CartPanel({
   tables,
   submitting,
   onPlaceOrder,
+  onQuickCashPay,
+  canQuickCashPay = false,
   onSendToPayment,
   onOpenPaymentQueue,
   counterRole,
@@ -255,6 +260,7 @@ export default function CartPanel({
   }, [priceOverrideOpen, effectiveDetailsDrawerOpen, onModalOpenChange]);
   const billingType = usePosSettingsStore((s) => s.billingType);
   const serviceModel = usePosSettingsStore((s) => s.serviceModel);
+  const rushMode = usePosSettingsStore((s) => s.rushMode);
   const t = useTranslations('pos');
   const tCommon = useTranslations('common');
   const tOrders = useTranslations('orders');
@@ -560,7 +566,7 @@ export default function CartPanel({
                             : 'flex-auto min-w-0 gap-0.5 px-0.5'
                       } whitespace-nowrap rounded-md text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed aria-pressed:forced-colors:outline-1 aria-pressed:forced-colors:outline-[Highlight] ${
                         isSelected
-                          ? 'bg-card text-brand shadow-sm'
+                          ? 'bg-card text-brand dark:bg-amber-950/50 dark:text-amber-500 shadow-sm'
                           : 'text-muted-foreground hover:text-foreground'
                       }`}
                     >
@@ -596,39 +602,44 @@ export default function CartPanel({
           >
             <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
               <Users size={13} className="shrink-0" />
-              <span className="font-medium text-foreground">{t('pax')}</span>
+              <span className="font-medium text-foreground">
+                {t('pax')}
+                {rushMode ? `: ${cart.guestCount}` : ''}
+              </span>
             </div>
             <div className="flex items-center gap-1.5">
-              <div className="inline-flex items-center rounded-full border border-border bg-card p-0.5">
-                <button
-                  type="button"
-                  aria-label={t('decreasePax')}
-                  onClick={() => cart.setGuestCount(Math.max(1, cart.guestCount - 1))}
-                  className="touch-target h-7 w-7 min-h-7 min-w-7 rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:bg-muted"
-                >
-                  <Minus size={12} />
-                </button>
-                <input
-                  aria-label={t('pax')}
-                  inputMode="numeric"
-                  type="number"
-                  min="1"
-                  max="99"
-                  value={cart.guestCount}
-                  onChange={(e) =>
-                    cart.setGuestCount(Math.min(99, Math.max(1, Number(e.target.value) || 1)))
-                  }
-                  className="w-8 text-center text-xs font-semibold tabular-nums border-0 outline-none bg-transparent"
-                />
-                <button
-                  type="button"
-                  aria-label={t('increasePax')}
-                  onClick={() => cart.setGuestCount(Math.min(99, cart.guestCount + 1))}
-                  className="touch-target h-7 w-7 min-h-7 min-w-7 rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:bg-muted"
-                >
-                  <Plus size={12} />
-                </button>
-              </div>
+              {!rushMode && (
+                <div className="inline-flex items-center rounded-full border border-border bg-card p-0.5">
+                  <button
+                    type="button"
+                    aria-label={t('decreasePax')}
+                    onClick={() => cart.setGuestCount(Math.max(1, cart.guestCount - 1))}
+                    className="touch-target h-7 w-7 min-h-7 min-w-7 rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:bg-muted"
+                  >
+                    <Minus size={12} />
+                  </button>
+                  <input
+                    aria-label={t('pax')}
+                    inputMode="numeric"
+                    type="number"
+                    min="1"
+                    max="99"
+                    value={cart.guestCount}
+                    onChange={(e) =>
+                      cart.setGuestCount(Math.min(99, Math.max(1, Number(e.target.value) || 1)))
+                    }
+                    className="w-8 text-center text-xs font-semibold tabular-nums border-0 outline-none bg-transparent"
+                  />
+                  <button
+                    type="button"
+                    aria-label={t('increasePax')}
+                    onClick={() => cart.setGuestCount(Math.min(99, cart.guestCount + 1))}
+                    className="touch-target h-7 w-7 min-h-7 min-w-7 rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:bg-muted"
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 data-testid="pos-order-details-edit-btn"
@@ -1302,6 +1313,34 @@ export default function CartPanel({
             </Button>
           )}
         </div>
+        {!existingOrder &&
+          canQuickCashPay &&
+          onQuickCashPay &&
+          !(
+            multiCounterEnabled &&
+            counterRole === 'ordering' &&
+            (cart.orderType === 'takeaway' || cart.orderType === 'dine_in')
+          ) &&
+          !(multiCounterEnabled && counterRole === 'payment' && cart.items.length === 0) && (
+            <Button
+              type="button"
+              data-testid="pos-quick-cash-pay-btn"
+              onClick={onQuickCashPay}
+              disabled={submitting || cart.items.length === 0 || Boolean(scheduleErrorMessage)}
+              className="w-full min-h-9 px-3 bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white font-semibold text-xs shadow-xs"
+            >
+              <Banknote size={15} className="me-1.5 shrink-0" />
+              <span className="truncate">{submitting ? t('quickCashPaying') : t('quickCashPay')}</span>
+              {!submitting && (
+                <span
+                  aria-hidden="true"
+                  className="hidden sm:inline-flex shrink-0 ms-1.5 px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-mono font-medium"
+                >
+                  F9
+                </span>
+              )}
+            </Button>
+          )}
       </div>
       {priceOverrideTarget && (
         <CartPriceOverrideModal
