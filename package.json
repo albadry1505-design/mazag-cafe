@@ -1,6 +1,6 @@
 {
   "name": "mazag-cafe",
-  "version": "3.14.13",
+  "version": "3.14.14",
   "description": "Offline-first POS system customized for Mazag Cafe (كافيه مزاج).",
   "engines": {
     "node": ">=22.12.0"

@@ -199,7 +199,7 @@ export interface ReceiptSettingsHydrationData {
 export const usePosSettingsStore = create<PosSettingsState>()(
   persist(
     (set) => ({
-      showProductImages: true,
+      showProductImages: false,
       productTileSize: 'small',
       customerMandatory: false,
       enforcePhoneLength: false,
