@@ -384,6 +384,10 @@ export const useCartStore = create<CartState>((set, get) => ({
   },
 }));
 
-onSessionBoundary(() => {
-  useCartStore.getState().clearPriceOverrides();
+onSessionBoundary((event) => {
+  if (event === 'logout') {
+    useCartStore.getState().clearCart();
+  } else {
+    useCartStore.getState().clearPriceOverrides();
+  }
 });

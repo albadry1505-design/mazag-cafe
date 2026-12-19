@@ -13,6 +13,7 @@ import {
   TrendingUp,
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { fetchAllRows } from '@/lib/supabase/paginate';
 import { usePortal } from '@/components/PortalContext';
 import { useLang } from '@/lib/i18n';
 import {
@@ -82,6 +83,7 @@ export default function DashboardPage() {
   const [activeOrdersCount, setActiveOrdersCount] = useState(0);
   const [occupiedTablesCount, setOccupiedTablesCount] = useState(0);
   const [items, setItems] = useState<OrderItemRow[]>([]);
+  const [cancelledOrderIds, setCancelledOrderIds] = useState<Set<number>>(new Set());
   const [products, setProducts] = useState<ProductRow[]>([]);
   const [categories, setCategories] = useState<CategoryRow[]>([]);
   const [staff, setStaff] = useState<StaffRow[]>([]);
@@ -102,27 +104,39 @@ export default function DashboardPage() {
       staffRes,
       ordersInRangeRes,
     ] = await Promise.all([
-      supabase
-        .from('pos_bills')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('paid_at', startIso)
-        .lt('paid_at', endIso)
-        .order('paid_at', { ascending: false }),
-      supabase
-        .from('pos_refunds')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('created_at', startIso)
-        .lt('created_at', endIso)
-        .order('created_at', { ascending: false }),
-      supabase
-        .from('pos_expenses')
-        .select('*')
-        .eq('store_id', storeId)
-        .is('voided_at', null)
-        .gte('incurred_on', fromDate)
-        .lte('incurred_on', toDate),
+      fetchAllRows<BillRow>((from, to) =>
+        supabase
+          .from('pos_bills')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('paid_at', startIso)
+          .lt('paid_at', endIso)
+          .order('paid_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      ),
+      fetchAllRows<RefundRow>((from, to) =>
+        supabase
+          .from('pos_refunds')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('created_at', startIso)
+          .lt('created_at', endIso)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      ),
+      fetchAllRows<ExpenseRow>((from, to) =>
+        supabase
+          .from('pos_expenses')
+          .select('*')
+          .eq('store_id', storeId)
+          .is('voided_at', null)
+          .gte('incurred_on', fromDate)
+          .lte('incurred_on', toDate)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
       supabase
         .from('pos_orders')
         .select('id', { count: 'exact', head: true })
@@ -135,44 +149,95 @@ export default function DashboardPage() {
         .eq('store_id', storeId)
         .eq('is_active', true)
         .eq('status', 'occupied'),
-      supabase.from('pos_products').select('store_id,id,category_id,name,price,cost,sku,is_active,deleted_at').eq('store_id', storeId),
-      supabase.from('pos_categories').select('*').eq('store_id', storeId),
-      supabase.from('pos_staff').select('*').eq('store_id', storeId),
-      supabase
-        .from('pos_orders')
-        .select('id,status')
-        .eq('store_id', storeId)
-        .neq('status', 'cancelled')
-        .gte('created_at', startIso)
-        .lt('created_at', endIso),
+      fetchAllRows<ProductRow>((from, to) =>
+        supabase
+          .from('pos_products')
+          .select('store_id,id,category_id,name,price,cost,sku,is_active,deleted_at')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<CategoryRow>((from, to) =>
+        supabase
+          .from('pos_categories')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<StaffRow>((from, to) =>
+        supabase
+          .from('pos_staff')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<Pick<OrderRow, 'id' | 'status'>>((from, to) =>
+        supabase
+          .from('pos_orders')
+          .select('id,status')
+          .eq('store_id', storeId)
+          .neq('status', 'cancelled')
+          .gte('created_at', startIso)
+          .lt('created_at', endIso)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
-    const billRows = (billsRes.data ?? []) as BillRow[];
+    const billRows = billsRes.data;
     setBills(billRows);
-    setRefunds((refundsRes.data ?? []) as RefundRow[]);
-    setExpenses((expensesRes.data ?? []) as ExpenseRow[]);
+    setRefunds(refundsRes.data);
+    setExpenses(expensesRes.data);
     setActiveOrdersCount(activeOrdersRes.count ?? 0);
     setOccupiedTablesCount(occupiedTablesRes.count ?? 0);
-    setProducts((productsRes.data ?? []) as ProductRow[]);
-    setCategories((categoriesRes.data ?? []) as CategoryRow[]);
-    setStaff((staffRes.data ?? []) as StaffRow[]);
+    setProducts(productsRes.data);
+    setCategories(categoriesRes.data);
+    setStaff(staffRes.data);
+
+    const billOrderIds = Array.from(new Set(billRows.map((b) => b.order_id)));
+    const nextCancelledOrderIds = new Set<number>();
+    if (billOrderIds.length > 0) {
+      for (let i = 0; i < billOrderIds.length; i += 200) {
+        const chunk = billOrderIds.slice(i, i + 200);
+        const { data: cancelledOrders } = await fetchAllRows<Pick<OrderRow, 'id'>>((from, to) =>
+          supabase
+            .from('pos_orders')
+            .select('id')
+            .eq('store_id', storeId)
+            .in('id', chunk)
+            .eq('status', 'cancelled')
+            .order('id', { ascending: true })
+            .range(from, to),
+        );
+        for (const o of cancelledOrders) {
+          nextCancelledOrderIds.add(o.id);
+        }
+      }
+    }
+    setCancelledOrderIds(nextCancelledOrderIds);
 
     const orderIds = Array.from(
       new Set([
-        ...billRows.map((b) => b.order_id),
-        ...((ordersInRangeRes.data ?? []) as Array<Pick<OrderRow, 'id'>>).map((o) => o.id),
+        ...billOrderIds,
+        ...ordersInRangeRes.data.map((o) => o.id),
       ]),
     );
     if (orderIds.length > 0) {
       const collectedItems: OrderItemRow[] = [];
       for (let i = 0; i < orderIds.length; i += 200) {
         const chunk = orderIds.slice(i, i + 200);
-        const { data: itemRows } = await supabase
-          .from('pos_order_items')
-          .select('*')
-          .eq('store_id', storeId)
-          .in('order_id', chunk);
-        if (itemRows) collectedItems.push(...(itemRows as OrderItemRow[]));
+        const { data: itemRows } = await fetchAllRows<OrderItemRow>((from, to) =>
+          supabase
+            .from('pos_order_items')
+            .select('*')
+            .eq('store_id', storeId)
+            .in('order_id', chunk)
+            .order('id', { ascending: true })
+            .range(from, to),
+        );
+        collectedItems.push(...itemRows);
       }
       setItems(collectedItems);
     } else {
@@ -248,13 +313,19 @@ export default function DashboardPage() {
         payMap.set('cash', cur);
       } else {
         for (const l of lines) {
-          const key = l.method.toLowerCase();
+          const key = l.method.trim().toLowerCase();
           const cur = payMap.get(key) ?? { amount: 0, count: 0 };
           cur.amount += l.amount;
           cur.count += 1;
           payMap.set(key, cur);
         }
       }
+    }
+    for (const ref of refunds) {
+      const key = (ref.method || 'cash').trim().toLowerCase();
+      const cur = payMap.get(key) ?? { amount: 0, count: 0 };
+      cur.amount -= Number(ref.amount_cents || 0) / minorFactor;
+      payMap.set(key, cur);
     }
     const paymentMix = Array.from(payMap.entries())
       .map(([method, v]) => ({ method, ...v }))
@@ -288,7 +359,13 @@ export default function DashboardPage() {
     const priceExceptions: OrderItemRow[] = [];
 
     for (const item of items) {
-      if (item.status === 'cancelled' || item.voided_at) continue;
+      if (
+        cancelledOrderIds.has(item.order_id) ||
+        item.voided_at ||
+        ['cancelled', 'voided', 'void_adjustment', 'refunded'].includes(item.status || '')
+      ) {
+        continue;
+      }
       if (item.price_overridden) priceExceptions.push(item);
       if (!paidOrderIds.has(item.order_id)) continue;
 
@@ -326,7 +403,7 @@ export default function DashboardPage() {
       categoryMix,
       priceExceptions: priceExceptions.slice(0, 10),
     };
-  }, [bills, refunds, expenses, items, products, categories, minorFactor, tz, ar]);
+  }, [bills, refunds, expenses, items, cancelledOrderIds, products, categories, minorFactor, tz, ar]);
 
   const staffMap = useMemo(() => new Map(staff.map((s) => [s.id, s.name])), [staff]);
   const maxHourly = Math.max(1, ...metrics.hours.map((h) => h.sales));

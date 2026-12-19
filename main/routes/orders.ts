@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import Decimal from 'decimal.js';
 import { Router, Request, Response } from 'express';
 import QRCode from 'qrcode';
 import {
@@ -22,6 +23,7 @@ import {
   getUserKdsStationIds,
   hasUserKdsStationAssignments,
   isKdsStationItemAllowed,
+  completeSettledReleasedOrderIfServed,
 } from '../db';
 import type { OrderCreateDisplayCode } from '../lib/order-create-display-codes';
 import { orderCreateDisplayCodeFromError } from '../lib/order-create-display-codes';
@@ -85,6 +87,8 @@ import {
 } from '../services/item-price-override';
 import { notifyKdsUpdate, notifyOrderUpdated } from '../services/kds';
 import { isOrderPrepaid } from '../services/service-model';
+import { computeCustomerWalletBalancesMap } from '../services/loyalty';
+import { syncTableStatusFromOrders } from '../services/tables';
 import { cloudSync } from '../services/cloud-sync';
 import { telegramAlerts } from '../services/telegram';
 import {
@@ -1033,6 +1037,8 @@ type ProductRow = TaxProductRow & {
   name: string;
   sku: string | null;
   price: string | number;
+  is_active?: number | null;
+  deleted_at?: string | null;
   requires_kitchen?: number | null;
 };
 
@@ -1103,6 +1109,12 @@ function insertOrderItems(
       throw Object.assign(new Error(`Product ${item.product_id} not found`), {
         statusCode: 404,
       });
+    }
+    if (!context.preserveSelections && (product.deleted_at || Number(product.is_active) !== 1)) {
+      throw Object.assign(
+        new Error(`Product "${product.name}" is unavailable or has been deleted`),
+        { statusCode: 400 },
+      );
     }
     const quantity = item.quantity;
     // Item discounts are applied via dedicated discount routes, not creation;
@@ -1307,6 +1319,13 @@ interface EditableOrderRow extends EngineChargeOrderRow {
   release_blocked_reason?: string | null;
 }
 
+function computeNonNegativeBalance(total: number, paidAmount: number, minorFactor: number): number {
+  return (
+    Math.max(0, Math.round(total * minorFactor) - Math.round(paidAmount * minorFactor)) /
+    minorFactor
+  );
+}
+
 function resolveOrderLevelDiscountAmount(
   order: {
     subtotal?: number | null;
@@ -1322,14 +1341,18 @@ function resolveOrderLevelDiscountAmount(
   const configuredValue = Number(order.discount_value || 0);
   if (order.discount_type === 'percentage') {
     if (configuredValue > 0) {
-      return Math.min(subtotal, Number(((subtotal * configuredValue) / 100).toFixed(decimals)));
+      return Decimal.min(subtotal, new Decimal(subtotal).mul(configuredValue).div(100))
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
     }
     const previousSubtotal = Number(order.subtotal || 0);
     if (existingDiscountAmount > 0 && previousSubtotal > 0) {
-      return Math.min(
+      return Decimal.min(
         subtotal,
-        Number((existingDiscountAmount * (subtotal / previousSubtotal)).toFixed(decimals)),
-      );
+        new Decimal(existingDiscountAmount).mul(subtotal).div(previousSubtotal),
+      )
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
     }
     return 0;
   }
@@ -1338,7 +1361,9 @@ function resolveOrderLevelDiscountAmount(
       ? configuredValue
       : existingDiscountAmount;
   if (flatDiscount <= 0) return 0;
-  return Math.min(subtotal, Number(flatDiscount.toFixed(decimals)));
+  return Decimal.min(subtotal, new Decimal(flatDiscount))
+    .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+    .toNumber();
 }
 
 interface OrderItemRow {
@@ -1505,7 +1530,6 @@ function batchHydrateOrders(db: ReturnType<typeof getDatabase>, orders: any[]) {
     );
   }
   const loyaltyEnabled = ['true', '1'].includes(getSettingValue('loyalty_enabled') || '');
-  const loyaltyByCustomerId = new Map<string, { credits: number; debits: number }>();
   const billCustomerIds = Array.from(
     new Set(
       Array.from(billsById.values())
@@ -1513,29 +1537,10 @@ function batchHydrateOrders(db: ReturnType<typeof getDatabase>, orders: any[]) {
         .filter(Boolean),
     ),
   );
-  if (loyaltyEnabled && billCustomerIds.length > 0) {
-    const ph = billCustomerIds.map(() => '?').join(',');
-    const rows = db
-      .prepare(`
-      SELECT customer_id, type, COALESCE(SUM(amount), 0) as total
-      FROM loyalty_ledger
-      WHERE customer_id IN (${ph})
-        AND type IN ('credit', 'debit')
-      GROUP BY customer_id, type
-    `)
-      .all(...billCustomerIds) as {
-      customer_id: string | number;
-      type: 'credit' | 'debit';
-      total: number;
-    }[];
-    for (const r of rows) {
-      const key = String(r.customer_id);
-      const current = loyaltyByCustomerId.get(key) || { credits: 0, debits: 0 };
-      if (r.type === 'credit') current.credits = Number(r.total) || 0;
-      if (r.type === 'debit') current.debits = Number(r.total) || 0;
-      loyaltyByCustomerId.set(key, current);
-    }
-  }
+  const loyaltyBalanceByCustomerId =
+    loyaltyEnabled && billCustomerIds.length > 0
+      ? computeCustomerWalletBalancesMap(db, billCustomerIds)
+      : new Map<string, number>();
 
   return parsedOrders.map((order) => {
     const itemList = itemsByOrder.get(order.id) || [];
@@ -1546,13 +1551,11 @@ function batchHydrateOrders(db: ReturnType<typeof getDatabase>, orders: any[]) {
     for (const billRow of bills) {
       if (billRow.customer_id) {
         const billLoyalty = loyaltyByBillId.get(billRow.id) || { earned: 0, redeemed: 0 };
-        const customerLoyalty = loyaltyByCustomerId.get(String(billRow.customer_id));
         billRow.points_earned = billLoyalty.earned;
         billRow.points_redeemed = billLoyalty.redeemed;
-        billRow.points_balance =
-          loyaltyEnabled && customerLoyalty
-            ? Math.max(0, customerLoyalty.credits - customerLoyalty.debits)
-            : null;
+        billRow.points_balance = loyaltyEnabled
+          ? (loyaltyBalanceByCustomerId.get(String(billRow.customer_id)) ?? 0)
+          : null;
       }
     }
     const bill = bills.find((row) => row.payment_status !== 'paid') || bills[0] || null;
@@ -2455,6 +2458,15 @@ router.post(
               diagnosticCode: 'PRODUCT_NOT_FOUND',
             });
           }
+          if (product.deleted_at || Number(product.is_active) !== 1) {
+            throw Object.assign(
+              new Error(`Product "${product.name}" is unavailable or has been deleted`),
+              {
+                statusCode: 400,
+                diagnosticCode: 'PRODUCT_UNAVAILABLE',
+              },
+            );
+          }
 
           const quantity = item.quantity;
           // Item discounts are applied via dedicated discount routes, not creation.
@@ -2699,14 +2711,13 @@ router.post(
           chargeTaxes,
           minorFactor,
         });
-        const preRoundTotal =
-          subtotal +
-          taxRollup.exclusiveTaxAmount +
-          delCharge +
-          appliedPackagingCharge +
-          appliedServiceCharge +
-          otherCharges;
-        const total = Number(preRoundTotal.toFixed(decimals));
+        const preRoundTotalDec = new Decimal(subtotal)
+          .plus(taxRollup.exclusiveTaxAmount)
+          .plus(delCharge)
+          .plus(appliedPackagingCharge)
+          .plus(appliedServiceCharge)
+          .plus(otherCharges);
+        const total = preRoundTotalDec.toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP).toNumber();
         if (!Number.isSafeInteger(Math.round(total * minorFactor))) {
           throw new ChargeValidationError('Order total exceeds the supported currency precision');
         }
@@ -3136,13 +3147,13 @@ router.post(
             statusCode: 400,
           });
         }
-        const refundedBill = db
+        const settledOrRefundedBill = db
           .prepare(
-            `SELECT 1 FROM bills WHERE order_id = ? AND payment_status IN ('refunded', 'partially_refunded') LIMIT 1`,
+            `SELECT 1 FROM bills WHERE order_id = ? AND payment_status IN ('paid', 'refunded', 'partially_refunded') LIMIT 1`,
           )
           .get(req.params.id);
-        if (refundedBill) {
-          throw Object.assign(new Error('Cannot add items to a refunded order'), {
+        if (settledOrRefundedBill) {
+          throw Object.assign(new Error('Cannot add items to a paid or refunded order'), {
             statusCode: 409,
           });
         }
@@ -3261,7 +3272,11 @@ router.post(
             pack,
             currency,
           );
-          const newBillBalance = Math.max(0, billTotal - (existingBill.paid_amount || 0));
+          const newBillBalance = computeNonNegativeBalance(
+            billTotal,
+            Number(existingBill.paid_amount || 0),
+            getCurrencyMinorUnitFactor(currency),
+          );
           db.prepare(
             `UPDATE bills SET subtotal = ?, total = ?, balance = ?, tax_amount = ?, tax_breakdown = ?, tax_snapshot = ?, discount_amount = ?, service_charge = ?, packaging_charge = ?, charges_breakdown = ?, round_off = ?, updated_at = ? WHERE id = ?`,
           ).run(
@@ -3511,7 +3526,7 @@ router.patch(
   requirePermission('orders.status.update'),
   asyncHandler(async (req: Request, res: Response) => {
     try {
-      const { status, reason, override_pin, free_table } = req.body;
+      const { status, reason, override_pin, free_table, mark_ready_items_served } = req.body;
 
       if (!status) {
         return res.status(400).json({ error: 'Status is required' });
@@ -3633,56 +3648,57 @@ router.patch(
 
       const nowStr = now();
 
-      const { updatedOrder, orderItems, table, changed, telegramQueued } = withTxn(() => {
-        const currentOrder = db
-          .prepare('SELECT * FROM orders WHERE id = ?')
-          .get(req.params.id) as any;
-        if (!currentOrder) {
-          throw Object.assign(new Error('Order not found'), { statusCode: 404 });
-        }
+      const { updatedOrder, orderItems, table, changed, telegramQueued, autoCompletedOrderId } =
+        withTxn(() => {
+          const currentOrder = db
+            .prepare('SELECT * FROM orders WHERE id = ?')
+            .get(req.params.id) as any;
+          if (!currentOrder) {
+            throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+          }
 
-        const authUser = (req as any).user;
-        if (!authUser?.userId || !hasPermission(authUser.userId, 'orders.status.update')) {
-          throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-        }
-
-        const liveUser = db
-          .prepare('SELECT role, category_ids FROM users WHERE id = ? AND is_active = 1')
-          .get(authUser.userId) as { role: string; category_ids: string | null } | undefined;
-        if (!liveUser) {
-          throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-        }
-        const categoryIds = hasRole(liveUser.role, ROLE_ACCESS.ownerManager)
-          ? []
-          : expandCategoryIdsWithSubcategories(db, parseCategoryIds(liveUser.category_ids));
-        const stationIds = getUserKdsStationIds(db, authUser.userId);
-        const hasStationAssignments = hasUserKdsStationAssignments(db, authUser.userId);
-        if (!stationIds || hasStationAssignments === null) {
-          throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-        }
-        if (hasStationAssignments && stationIds.length === 0) {
-          throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-        }
-        if (categoryIds.length > 0 || stationIds.length > 0) {
-          const stationScope = getKdsStationRoutingScope(db, stationIds, categoryIds);
-          if (!stationScope) {
+          const authUser = (req as any).user;
+          if (!authUser?.userId || !hasPermission(authUser.userId, 'orders.status.update')) {
             throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
           }
-          const orderStationRow = currentOrder.table_id
-            ? (db
-                .prepare('SELECT kitchen_station_id FROM tables WHERE id = ?')
-                .get(currentOrder.table_id) as { kitchen_station_id: string | null } | undefined)
-            : undefined;
-          const orderStationId = orderStationRow?.kitchen_station_id;
-          if (
-            stationIds.length > 0 &&
-            orderStationId &&
-            !stationIds.includes(String(orderStationId))
-          ) {
+
+          const liveUser = db
+            .prepare('SELECT role, category_ids FROM users WHERE id = ? AND is_active = 1')
+            .get(authUser.userId) as { role: string; category_ids: string | null } | undefined;
+          if (!liveUser) {
             throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
           }
-          const activeItemCategories = db
-            .prepare(`
+          const categoryIds = hasRole(liveUser.role, ROLE_ACCESS.ownerManager)
+            ? []
+            : expandCategoryIdsWithSubcategories(db, parseCategoryIds(liveUser.category_ids));
+          const stationIds = getUserKdsStationIds(db, authUser.userId);
+          const hasStationAssignments = hasUserKdsStationAssignments(db, authUser.userId);
+          if (!stationIds || hasStationAssignments === null) {
+            throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+          }
+          if (hasStationAssignments && stationIds.length === 0) {
+            throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+          }
+          if (categoryIds.length > 0 || stationIds.length > 0) {
+            const stationScope = getKdsStationRoutingScope(db, stationIds, categoryIds);
+            if (!stationScope) {
+              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+            }
+            const orderStationRow = currentOrder.table_id
+              ? (db
+                  .prepare('SELECT kitchen_station_id FROM tables WHERE id = ?')
+                  .get(currentOrder.table_id) as { kitchen_station_id: string | null } | undefined)
+              : undefined;
+            const orderStationId = orderStationRow?.kitchen_station_id;
+            if (
+              stationIds.length > 0 &&
+              orderStationId &&
+              !stationIds.includes(String(orderStationId))
+            ) {
+              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+            }
+            const activeItemCategories = db
+              .prepare(`
               SELECT oi.id, p.category_id
               FROM order_items oi
               LEFT JOIN products p ON p.id = oi.product_id
@@ -3690,419 +3706,485 @@ router.patch(
                 AND oi.status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')
                 AND oi.quantity > 0
             `)
-            .all(req.params.id) as Array<{ id: number; category_id: string | null }>;
-          if (activeItemCategories.length === 0) {
-            if (
-              categoryIds.length > 0 ||
-              (stationIds.length > 0 &&
+              .all(req.params.id) as Array<{ id: number; category_id: string | null }>;
+            if (activeItemCategories.length === 0) {
+              if (
+                categoryIds.length > 0 ||
+                (stationIds.length > 0 &&
+                  !isKdsStationItemAllowed(
+                    stationIds,
+                    stationScope.tablelessCategoryIds,
+                    orderStationId,
+                    null,
+                    orderStationId
+                      ? stationScope.categoryIdsByStation[String(orderStationId)]
+                      : undefined,
+                    stationScope.hasUnrestrictedStation,
+                  ))
+              ) {
+                throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+              }
+            }
+            for (const item of activeItemCategories) {
+              if (
+                categoryIds.length > 0 &&
+                (!item.category_id || !categoryIds.includes(String(item.category_id)))
+              ) {
+                throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+              }
+              if (
+                stationIds.length > 0 &&
                 !isKdsStationItemAllowed(
                   stationIds,
                   stationScope.tablelessCategoryIds,
                   orderStationId,
-                  null,
+                  item.category_id,
                   orderStationId
                     ? stationScope.categoryIdsByStation[String(orderStationId)]
                     : undefined,
                   stationScope.hasUnrestrictedStation,
-                ))
-            ) {
-              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+                )
+              ) {
+                throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+              }
             }
           }
-          for (const item of activeItemCategories) {
-            if (
-              categoryIds.length > 0 &&
-              (!item.category_id || !categoryIds.includes(String(item.category_id)))
-            ) {
-              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-            }
-            if (
-              stationIds.length > 0 &&
-              !isKdsStationItemAllowed(
-                stationIds,
-                stationScope.tablelessCategoryIds,
-                orderStationId,
-                item.category_id,
-                orderStationId
-                  ? stationScope.categoryIdsByStation[String(orderStationId)]
-                  : undefined,
-                stationScope.hasUnrestrictedStation,
-              )
-            ) {
-              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
-            }
-          }
-        }
 
-        if (currentOrder.status === status) {
-          // Idempotent same-state request for order
-          const items = attachEffectiveAddons(
+          if (currentOrder.status === status) {
+            if (status === 'served' && mark_ready_items_served === true) {
+              const readyItemsWhere = isKdsEnabled()
+                ? "status = 'ready'"
+                : "status IN ('pending', 'preparing', 'ready')";
+              const itemUpdate = db
+                .prepare(
+                  `UPDATE order_items SET status = 'served', updated_at = ? WHERE order_id = ? AND ${readyItemsWhere}`,
+                )
+                .run(nowStr, req.params.id);
+              if (itemUpdate.changes > 0) {
+                const autoCompleted = completeSettledReleasedOrderIfServed(
+                  db,
+                  req.params.id as string,
+                  nowStr,
+                )
+                  ? String(req.params.id)
+                  : null;
+                recordOrderAudit(db, {
+                  orderId: req.params.id as string,
+                  actorUserId: authUser.userId,
+                  action: 'items_served',
+                  details: { count: itemUpdate.changes },
+                });
+                const refreshedOrder = parseRowJson(
+                  db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id),
+                ) as any;
+                const items = attachEffectiveAddons(
+                  db,
+                  db
+                    .prepare('SELECT * FROM order_items WHERE order_id = ?')
+                    .all(req.params.id)
+                    .map(parseItemJson) as any[],
+                );
+                const tableRow = refreshedOrder.table_id
+                  ? (db
+                      .prepare('SELECT * FROM tables WHERE id = ?')
+                      .get(refreshedOrder.table_id) as any)
+                  : null;
+                const tableObj = tableRow ? { ...tableRow, name: tableRow.number } : null;
+                return {
+                  updatedOrder: refreshedOrder,
+                  orderItems: items,
+                  table: tableObj,
+                  changed: true,
+                  telegramQueued: false,
+                  autoCompletedOrderId: autoCompleted,
+                };
+              }
+            }
+            // Idempotent same-state request for order
+            const items = attachEffectiveAddons(
+              db,
+              db
+                .prepare('SELECT * FROM order_items WHERE order_id = ?')
+                .all(req.params.id)
+                .map(parseItemJson) as any[],
+            );
+            const tableRow = currentOrder.table_id
+              ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(currentOrder.table_id) as any)
+              : null;
+            const tableObj = tableRow ? { ...tableRow, name: tableRow.number } : null;
+            return {
+              updatedOrder: parseRowJson(currentOrder),
+              orderItems: items,
+              table: tableObj,
+              changed: false,
+              telegramQueued: false,
+              autoCompletedOrderId: null as string | null,
+            };
+          }
+
+          const VALID_TRANSITIONS: Record<string, string[]> = {
+            pending: ['preparing', 'ready', 'served', 'completed', 'cancelled'],
+            preparing: ['ready', 'served', 'completed', 'cancelled'],
+            ready: ['served', 'completed', 'cancelled'],
+            served: ['completed', 'cancelled'],
+            completed: [],
+            cancelled: [],
+          };
+
+          const allowedTargets = VALID_TRANSITIONS[currentOrder.status] || [];
+          if (!allowedTargets.includes(status)) {
+            throw Object.assign(
+              new Error(
+                `Cannot transition order status from '${currentOrder.status}' to '${status}'`,
+              ),
+              { statusCode: 400 },
+            );
+          }
+          if (isUnreleasedOrderRow(currentOrder) && status !== 'cancelled') {
+            throw Object.assign(
+              new Error(
+                'Scheduled order must be released to the kitchen before updating kitchen status.',
+              ),
+              { statusCode: 409, code: 'ORDER_NOT_RELEASED' },
+            );
+          }
+
+          // Evaluate item progress, kitchen delivery policy, and bill/payment state
+          // inside the authoritative transaction.
+          const hasItemsInProgress =
+            db
+              .prepare(`
+        SELECT 1 FROM order_items
+        WHERE order_id = ? AND status IN ('preparing', 'ready', 'served', 'completed')
+        LIMIT 1
+      `)
+              .get(req.params.id) !== undefined;
+          const statusOrder = ['pending', 'preparing', 'ready', 'served', 'completed'];
+          const currentStatusIndex = statusOrder.indexOf(currentOrder.status);
+
+          const {
+            minorFactor,
+            roundCurrency,
+            evaluatedBills,
+            totalOutstandingMinor,
+            totalCollectedMinor,
+            paymentBlocksCompletion: rawPaymentBlocksCompletion,
+          } = evaluateOrderStatusPaymentBlock(
+            db,
+            req.params.id,
+            currentOrder.total,
+            currentOrder.round_off,
+          );
+          const paymentBlocksCompletion = status === 'completed' && rawPaymentBlocksCompletion;
+
+          const requireKitchenDelivered = db
+            .prepare(
+              "SELECT value FROM settings WHERE key = 'require_kitchen_delivered_before_settlement'",
+            )
+            .get() as { value: string } | undefined;
+          const kdsEnabled = db
+            .prepare("SELECT value FROM settings WHERE key = 'kds_enabled'")
+            .get() as { value: string } | undefined;
+          const kitchenPolicyApplies =
+            requireKitchenDelivered?.value === 'true' &&
+            kdsEnabled?.value !== 'false' &&
+            !isOrderPrepaid(db, currentOrder.type);
+          const undeliveredKitchenItems =
+            status === 'completed' && kitchenPolicyApplies
+              ? (db
+                  .prepare(`
+                  SELECT product_name FROM order_items
+                  WHERE order_id = ? AND status IN ('pending', 'preparing', 'ready')
+                `)
+                  .all(req.params.id) as { product_name: string }[])
+              : [];
+          const kitchenBlocksCompletion =
+            status === 'completed' && undeliveredKitchenItems.length > 0;
+
+          const orderInProgressForCancel = currentStatusIndex > 0 || hasItemsInProgress;
+          const hasCollectedFundsOnOrder = evaluatedBills.some((b) => b.hasCollectedFunds);
+          if (
+            status === 'cancelled' &&
+            isScheduledOrderRow(currentOrder) &&
+            hasCollectedFundsOnOrder
+          ) {
+            throw Object.assign(
+              new Error(
+                'Collected payment must be fully refunded before cancelling a scheduled order.',
+              ),
+              { statusCode: 409, code: 'REFUND_REQUIRED_BEFORE_CANCEL' },
+            );
+          }
+          const requiresCancelOverride =
+            status === 'cancelled' && (orderInProgressForCancel || hasCollectedFundsOnOrder);
+          const requiresCompleteOverride =
+            status === 'completed' && (paymentBlocksCompletion || kitchenBlocksCompletion);
+          const requiresOverride = requiresCancelOverride || requiresCompleteOverride;
+
+          const overriddenSafeguards: string[] = [];
+          if (status === 'completed') {
+            if (paymentBlocksCompletion) overriddenSafeguards.push('unsettled_payment');
+            if (kitchenBlocksCompletion) overriddenSafeguards.push('kitchen_undelivered');
+          } else if (status === 'cancelled') {
+            if (orderInProgressForCancel) overriddenSafeguards.push('order_in_progress');
+            if (hasCollectedFundsOnOrder) overriddenSafeguards.push('collected_funds');
+          }
+
+          let approvedByUserId: string | undefined;
+          if (requiresOverride) {
+            if (!override_pin || typeof override_pin !== 'string') {
+              let missingPinMessage = 'Manager PIN required to cancel order in progress';
+              if (status === 'cancelled' && hasCollectedFundsOnOrder && !orderInProgressForCancel) {
+                missingPinMessage = 'Manager PIN required to cancel order with collected payment';
+              } else if (status === 'completed') {
+                if (paymentBlocksCompletion && kitchenBlocksCompletion) {
+                  missingPinMessage =
+                    'Manager PIN required to complete unpaid order with undelivered kitchen items';
+                } else if (paymentBlocksCompletion) {
+                  missingPinMessage = 'Manager PIN required to complete unpaid order';
+                } else {
+                  missingPinMessage =
+                    'Manager PIN required to complete order with undelivered kitchen items';
+                }
+              }
+              throw Object.assign(new Error(missingPinMessage), { statusCode: 400 });
+            }
+
+            const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+            const canonicalIp = normalizeIpForRateLimit(clientIp);
+            const rateLimitKey =
+              status === 'cancelled'
+                ? `pin:${canonicalIp}:order-cancel`
+                : `pin:${canonicalIp}:order-complete`;
+            if (isPinRateLimited(rateLimitKey)) {
+              throw Object.assign(new Error('Too many PIN attempts. Try again in 15 minutes.'), {
+                statusCode: 429,
+              });
+            }
+
+            const explicitApproverId =
+              req.body.approver_id || req.body.manager_id || req.body.user_id;
+
+            let user: PinApproverCandidate | undefined;
+            if (preVerifiedStatusApprover) {
+              const candidate = db
+                .prepare(
+                  "SELECT id, role, pin_hash, is_active FROM users WHERE id = ? AND role IN ('owner', 'manager')",
+                )
+                .get(preVerifiedStatusApprover.id) as
+                | { id: string; role: string; pin_hash: string | null; is_active: number }
+                | undefined;
+              if (
+                candidate &&
+                candidate.is_active === 1 &&
+                candidate.pin_hash === preVerifiedStatusApprover.verifiedPinHash &&
+                hasRole(candidate.role, ROLE_ACCESS.ownerManager) &&
+                hasPermission(candidate.id, 'orders.status.update') &&
+                (status !== 'cancelled' || hasPermission(candidate.id, 'orders.item.cancel')) &&
+                (!paymentBlocksCompletion || hasPermission(candidate.id, 'payments.take')) &&
+                (!explicitApproverId || candidate.id === explicitApproverId)
+              ) {
+                user = { id: candidate.id, role: candidate.role, pin_hash: candidate.pin_hash };
+              }
+            }
+
+            if (!user) {
+              checkPinRateLimit(rateLimitKey);
+              throw Object.assign(new Error('Invalid manager PIN'), { statusCode: 403 });
+            }
+            clearPinRateLimit(rateLimitKey);
+            approvedByUserId = user.id;
+          }
+
+          let txAutoCompletedOrderId: string | null = null;
+          switch (status) {
+            case 'preparing':
+              db.prepare(
+                'UPDATE orders SET status = ?, cooking_started_at = ?, updated_at = ? WHERE id = ?',
+              ).run(status, nowStr, nowStr, req.params.id);
+              break;
+
+            case 'ready':
+              db.prepare(
+                'UPDATE orders SET status = ?, ready_at = ?, updated_at = ? WHERE id = ?',
+              ).run(status, nowStr, nowStr, req.params.id);
+              break;
+
+            case 'served':
+              db.prepare(
+                'UPDATE orders SET status = ?, served_at = ?, updated_at = ? WHERE id = ?',
+              ).run(status, nowStr, nowStr, req.params.id);
+              if (mark_ready_items_served === true) {
+                const readyItemsWhere = isKdsEnabled()
+                  ? "status = 'ready'"
+                  : "status IN ('pending', 'preparing', 'ready')";
+                db.prepare(
+                  `UPDATE order_items SET status = 'served', updated_at = ? WHERE order_id = ? AND ${readyItemsWhere}`,
+                ).run(nowStr, req.params.id);
+                if (completeSettledReleasedOrderIfServed(db, req.params.id as string, nowStr)) {
+                  txAutoCompletedOrderId = String(req.params.id);
+                }
+              }
+              break;
+
+            case 'completed':
+              db.prepare(
+                'UPDATE orders SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?',
+              ).run(status, nowStr, nowStr, req.params.id);
+              db.prepare(`
+            UPDATE order_items SET status = 'served', updated_at = ?
+            WHERE order_id = ? AND status IN ('pending', 'preparing', 'ready')
+          `).run(nowStr, req.params.id);
+              if (currentOrder.table_id) {
+                syncTableStatusFromOrders(db, currentOrder.table_id, nowStr);
+              }
+              break;
+
+            case 'cancelled': {
+              // Never restore stock on unreleased scheduled orders since stock was never deducted.
+              const eligibleItems = isUnreleasedOrderRow(currentOrder)
+                ? []
+                : (db
+                    .prepare(`
+            SELECT * FROM order_items
+            WHERE order_id = ? AND status = 'pending'
+          `)
+                    .all(req.params.id) as Array<{
+                    id: number;
+                    product_id: string;
+                    variant_id: string | null;
+                    quantity?: number;
+                    inventory_product_id: string | null;
+                    inventory_variant_id: string | null;
+                    inventory_deducted_quantity: number;
+                    recipe_snapshot: string | null;
+                    updated_at: string;
+                  }>);
+
+              for (const item of eligibleItems) {
+                const inventoryTarget =
+                  item.inventory_deducted_quantity > 0 ? orderItemInventoryTarget(db, item) : null;
+                if (inventoryTarget) {
+                  adjustProductStock(db, {
+                    productId: inventoryTarget.productId,
+                    variantId: inventoryTarget.variantId,
+                    quantityDelta: item.inventory_deducted_quantity,
+                    movementType: 'cancel_restore',
+                    referenceType: 'order_item',
+                    referenceId: `${item.id}:${item.updated_at}`,
+                    reason: reason || 'Order cancelled',
+                    actorUserId: authUser.userId,
+                  });
+                }
+                moveOrderItemAddonStock(db, orderItemAddonStockLines(db, item.id), {
+                  direction: 'restore',
+                  actorUserId: authUser.userId,
+                  referenceId: `${item.id}:${item.updated_at}`,
+                  reason: reason || 'Order cancelled',
+                });
+                const recipeSnapshot = parseRecipeSnapshot(item.recipe_snapshot);
+                if (recipeSnapshot) {
+                  applyRecipeSnapshot(db, recipeSnapshot, {
+                    direction: 'restore',
+                    actorUserId: authUser.userId,
+                    referenceId: `${item.id}:${item.updated_at}`,
+                  });
+                }
+              }
+
+              db.prepare(`
+            UPDATE order_items SET status = 'cancelled', updated_at = ?
+            WHERE order_id = ? AND status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')
+          `).run(nowStr, req.params.id);
+
+              db.prepare(
+                'UPDATE orders SET status = ?, cancelled_at = ?, cancellation_reason = ?, updated_at = ? WHERE id = ?',
+              ).run(status, nowStr, reason, nowStr, req.params.id);
+              // Only free table if explicitly requested (default: true for backward compatibility)
+              if (currentOrder.table_id && free_table !== false) {
+                syncTableStatusFromOrders(db, currentOrder.table_id, nowStr);
+              }
+              break;
+            }
+          }
+
+          recordOrderAudit(db, {
+            orderId: req.params.id as string,
+            actorUserId: authUser.userId,
+            action: 'status_changed',
+            details: {
+              from: currentOrder.status,
+              to: status,
+              ...(approvedByUserId && {
+                actor_user_id: authUser.userId,
+                approved_by: approvedByUserId,
+                overridden_safeguards: overriddenSafeguards,
+                bill_ids: evaluatedBills.map((b) => b.id),
+                outstanding_amount: roundCurrency(totalOutstandingMinor / minorFactor),
+                outstanding_amounts: evaluatedBills.map((b) => ({
+                  bill_id: b.id,
+                  outstanding_amount: roundCurrency(b.unpaidBalanceMinor / minorFactor),
+                  collected_amount: roundCurrency(b.effectiveCollectedMinor / minorFactor),
+                })),
+                collected_amount: roundCurrency(totalCollectedMinor / minorFactor),
+                ...(kitchenBlocksCompletion
+                  ? { undelivered_items: undeliveredKitchenItems.map((i) => i.product_name) }
+                  : {}),
+              }),
+              ...(status === 'cancelled' && reason ? { reason } : {}),
+            },
+          });
+
+          const updatedOrder = parseRowJson(
+            db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id),
+          ) as any;
+          const orderItems = attachEffectiveAddons(
             db,
             db
               .prepare('SELECT * FROM order_items WHERE order_id = ?')
               .all(req.params.id)
               .map(parseItemJson) as any[],
           );
-          const tableRow = currentOrder.table_id
-            ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(currentOrder.table_id) as any)
+          const tableRow2 = updatedOrder.table_id
+            ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(updatedOrder.table_id) as any)
             : null;
-          const tableObj = tableRow ? { ...tableRow, name: tableRow.number } : null;
-          return {
-            updatedOrder: parseRowJson(currentOrder),
-            orderItems: items,
-            table: tableObj,
-            changed: false,
-            telegramQueued: false,
-          };
-        }
-
-        const VALID_TRANSITIONS: Record<string, string[]> = {
-          pending: ['preparing', 'ready', 'served', 'completed', 'cancelled'],
-          preparing: ['ready', 'served', 'completed', 'cancelled'],
-          ready: ['served', 'completed', 'cancelled'],
-          served: ['completed', 'cancelled'],
-          completed: [],
-          cancelled: [],
-        };
-
-        const allowedTargets = VALID_TRANSITIONS[currentOrder.status] || [];
-        if (!allowedTargets.includes(status)) {
-          throw Object.assign(
-            new Error(
-              `Cannot transition order status from '${currentOrder.status}' to '${status}'`,
-            ),
-            { statusCode: 400 },
-          );
-        }
-        if (isUnreleasedOrderRow(currentOrder) && status !== 'cancelled') {
-          throw Object.assign(
-            new Error(
-              'Scheduled order must be released to the kitchen before updating kitchen status.',
-            ),
-            { statusCode: 409, code: 'ORDER_NOT_RELEASED' },
-          );
-        }
-
-        // Evaluate item progress, kitchen delivery policy, and bill/payment state
-        // inside the authoritative transaction.
-        const hasItemsInProgress =
-          db
-            .prepare(`
-        SELECT 1 FROM order_items
-        WHERE order_id = ? AND status IN ('preparing', 'ready', 'served', 'completed')
-        LIMIT 1
-      `)
-            .get(req.params.id) !== undefined;
-        const statusOrder = ['pending', 'preparing', 'ready', 'served', 'completed'];
-        const currentStatusIndex = statusOrder.indexOf(currentOrder.status);
-
-        const {
-          minorFactor,
-          roundCurrency,
-          evaluatedBills,
-          totalOutstandingMinor,
-          totalCollectedMinor,
-          paymentBlocksCompletion: rawPaymentBlocksCompletion,
-        } = evaluateOrderStatusPaymentBlock(
-          db,
-          req.params.id,
-          currentOrder.total,
-          currentOrder.round_off,
-        );
-        const paymentBlocksCompletion = status === 'completed' && rawPaymentBlocksCompletion;
-
-        const requireKitchenDelivered = db
-          .prepare(
-            "SELECT value FROM settings WHERE key = 'require_kitchen_delivered_before_settlement'",
-          )
-          .get() as { value: string } | undefined;
-        const kdsEnabled = db
-          .prepare("SELECT value FROM settings WHERE key = 'kds_enabled'")
-          .get() as { value: string } | undefined;
-        const kitchenPolicyApplies =
-          requireKitchenDelivered?.value === 'true' &&
-          kdsEnabled?.value !== 'false' &&
-          !isOrderPrepaid(db, currentOrder.type);
-        const undeliveredKitchenItems =
-          status === 'completed' && kitchenPolicyApplies
-            ? (db
-                .prepare(`
-                  SELECT product_name FROM order_items
-                  WHERE order_id = ? AND status IN ('pending', 'preparing', 'ready')
-                `)
-                .all(req.params.id) as { product_name: string }[])
-            : [];
-        const kitchenBlocksCompletion =
-          status === 'completed' && undeliveredKitchenItems.length > 0;
-
-        const orderInProgressForCancel = currentStatusIndex > 0 || hasItemsInProgress;
-        const hasCollectedFundsOnOrder = evaluatedBills.some((b) => b.hasCollectedFunds);
-        if (
-          status === 'cancelled' &&
-          isScheduledOrderRow(currentOrder) &&
-          hasCollectedFundsOnOrder
-        ) {
-          throw Object.assign(
-            new Error(
-              'Collected payment must be fully refunded before cancelling a scheduled order.',
-            ),
-            { statusCode: 409, code: 'REFUND_REQUIRED_BEFORE_CANCEL' },
-          );
-        }
-        const requiresCancelOverride =
-          status === 'cancelled' && (orderInProgressForCancel || hasCollectedFundsOnOrder);
-        const requiresCompleteOverride =
-          status === 'completed' && (paymentBlocksCompletion || kitchenBlocksCompletion);
-        const requiresOverride = requiresCancelOverride || requiresCompleteOverride;
-
-        const overriddenSafeguards: string[] = [];
-        if (status === 'completed') {
-          if (paymentBlocksCompletion) overriddenSafeguards.push('unsettled_payment');
-          if (kitchenBlocksCompletion) overriddenSafeguards.push('kitchen_undelivered');
-        } else if (status === 'cancelled') {
-          if (orderInProgressForCancel) overriddenSafeguards.push('order_in_progress');
-          if (hasCollectedFundsOnOrder) overriddenSafeguards.push('collected_funds');
-        }
-
-        let approvedByUserId: string | undefined;
-        if (requiresOverride) {
-          if (!override_pin || typeof override_pin !== 'string') {
-            let missingPinMessage = 'Manager PIN required to cancel order in progress';
-            if (status === 'cancelled' && hasCollectedFundsOnOrder && !orderInProgressForCancel) {
-              missingPinMessage = 'Manager PIN required to cancel order with collected payment';
-            } else if (status === 'completed') {
-              if (paymentBlocksCompletion && kitchenBlocksCompletion) {
-                missingPinMessage =
-                  'Manager PIN required to complete unpaid order with undelivered kitchen items';
-              } else if (paymentBlocksCompletion) {
-                missingPinMessage = 'Manager PIN required to complete unpaid order';
-              } else {
-                missingPinMessage =
-                  'Manager PIN required to complete order with undelivered kitchen items';
-              }
-            }
-            throw Object.assign(new Error(missingPinMessage), { statusCode: 400 });
-          }
-
-          const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-          const canonicalIp = normalizeIpForRateLimit(clientIp);
-          const rateLimitKey =
-            status === 'cancelled'
-              ? `pin:${canonicalIp}:order-cancel`
-              : `pin:${canonicalIp}:order-complete`;
-          if (isPinRateLimited(rateLimitKey)) {
-            throw Object.assign(new Error('Too many PIN attempts. Try again in 15 minutes.'), {
-              statusCode: 429,
-            });
-          }
-
-          const explicitApproverId =
-            req.body.approver_id || req.body.manager_id || req.body.user_id;
-
-          let user: PinApproverCandidate | undefined;
-          if (preVerifiedStatusApprover) {
-            const candidate = db
-              .prepare(
-                "SELECT id, role, pin_hash, is_active FROM users WHERE id = ? AND role IN ('owner', 'manager')",
-              )
-              .get(preVerifiedStatusApprover.id) as
-              | { id: string; role: string; pin_hash: string | null; is_active: number }
-              | undefined;
-            if (
-              candidate &&
-              candidate.is_active === 1 &&
-              candidate.pin_hash === preVerifiedStatusApprover.verifiedPinHash &&
-              hasRole(candidate.role, ROLE_ACCESS.ownerManager) &&
-              hasPermission(candidate.id, 'orders.status.update') &&
-              (status !== 'cancelled' || hasPermission(candidate.id, 'orders.item.cancel')) &&
-              (!paymentBlocksCompletion || hasPermission(candidate.id, 'payments.take')) &&
-              (!explicitApproverId || candidate.id === explicitApproverId)
-            ) {
-              user = { id: candidate.id, role: candidate.role, pin_hash: candidate.pin_hash };
-            }
-          }
-
-          if (!user) {
-            checkPinRateLimit(rateLimitKey);
-            throw Object.assign(new Error('Invalid manager PIN'), { statusCode: 403 });
-          }
-          clearPinRateLimit(rateLimitKey);
-          approvedByUserId = user.id;
-        }
-
-        switch (status) {
-          case 'preparing':
-            db.prepare(
-              'UPDATE orders SET status = ?, cooking_started_at = ?, updated_at = ? WHERE id = ?',
-            ).run(status, nowStr, nowStr, req.params.id);
-            break;
-
-          case 'ready':
-            db.prepare(
-              'UPDATE orders SET status = ?, ready_at = ?, updated_at = ? WHERE id = ?',
-            ).run(status, nowStr, nowStr, req.params.id);
-            break;
-
-          case 'served':
-            db.prepare(
-              'UPDATE orders SET status = ?, served_at = ?, updated_at = ? WHERE id = ?',
-            ).run(status, nowStr, nowStr, req.params.id);
-            break;
-
-          case 'completed':
-            db.prepare(
-              'UPDATE orders SET status = ?, completed_at = ?, updated_at = ? WHERE id = ?',
-            ).run(status, nowStr, nowStr, req.params.id);
-            db.prepare(`
-            UPDATE order_items SET status = 'served', updated_at = ?
-            WHERE order_id = ? AND status IN ('pending', 'preparing', 'ready')
-          `).run(nowStr, req.params.id);
-            if (currentOrder.table_id) {
-              db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-                nowStr,
-                currentOrder.table_id,
-              );
-            }
-            break;
-
-          case 'cancelled': {
-            // Never restore stock on unreleased scheduled orders since stock was never deducted.
-            const eligibleItems = isUnreleasedOrderRow(currentOrder)
-              ? []
-              : (db
-                  .prepare(`
-            SELECT * FROM order_items
-            WHERE order_id = ? AND status = 'pending'
-          `)
-                  .all(req.params.id) as Array<{
-                  id: number;
-                  product_id: string;
-                  variant_id: string | null;
-                  quantity?: number;
-                  inventory_product_id: string | null;
-                  inventory_variant_id: string | null;
-                  inventory_deducted_quantity: number;
-                  recipe_snapshot: string | null;
-                  updated_at: string;
-                }>);
-
-            for (const item of eligibleItems) {
-              const inventoryTarget =
-                item.inventory_deducted_quantity > 0 ? orderItemInventoryTarget(db, item) : null;
-              if (inventoryTarget) {
-                adjustProductStock(db, {
-                  productId: inventoryTarget.productId,
-                  variantId: inventoryTarget.variantId,
-                  quantityDelta: item.inventory_deducted_quantity,
-                  movementType: 'cancel_restore',
-                  referenceType: 'order_item',
-                  referenceId: `${item.id}:${item.updated_at}`,
-                  reason: reason || 'Order cancelled',
-                  actorUserId: authUser.userId,
-                });
-              }
-              moveOrderItemAddonStock(db, orderItemAddonStockLines(db, item.id), {
-                direction: 'restore',
+          const table = tableRow2 ? { ...tableRow2, name: tableRow2.number } : null;
+          let telegramQueued = false;
+          if (status === 'cancelled') {
+            try {
+              telegramQueued = telegramAlerts.enqueueOrderCancelled(db, {
+                orderId: updatedOrder.id,
+                orderNumber: String(updatedOrder.order_number || updatedOrder.id),
+                orderType: String(updatedOrder.type || ''),
+                previousStatus: String(currentOrder.status || ''),
+                tableName: table?.name ?? null,
+                originalTotal: Number(currentOrder.total || 0),
+                items: orderItems,
                 actorUserId: authUser.userId,
-                referenceId: `${item.id}:${item.updated_at}`,
-                reason: reason || 'Order cancelled',
+                approvedByUserId: approvedByUserId ?? null,
+                reason: typeof reason === 'string' ? reason : null,
+                cancelledAt: nowStr,
+                source: 'order_status',
               });
-              const recipeSnapshot = parseRecipeSnapshot(item.recipe_snapshot);
-              if (recipeSnapshot) {
-                applyRecipeSnapshot(db, recipeSnapshot, {
-                  direction: 'restore',
-                  actorUserId: authUser.userId,
-                  referenceId: `${item.id}:${item.updated_at}`,
-                });
-              }
+            } catch (err) {
+              console.warn('[Orders] Failed to enqueue Telegram cancellation alert:', err);
             }
-
-            db.prepare(`
-            UPDATE order_items SET status = 'cancelled', updated_at = ?
-            WHERE order_id = ? AND status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')
-          `).run(nowStr, req.params.id);
-
-            db.prepare(
-              'UPDATE orders SET status = ?, cancelled_at = ?, cancellation_reason = ?, updated_at = ? WHERE id = ?',
-            ).run(status, nowStr, reason, nowStr, req.params.id);
-            // Only free table if explicitly requested (default: true for backward compatibility)
-            if (currentOrder.table_id && free_table !== false) {
-              db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-                nowStr,
-                currentOrder.table_id,
-              );
-            }
-            break;
           }
-        }
-
-        recordOrderAudit(db, {
-          orderId: req.params.id as string,
-          actorUserId: authUser.userId,
-          action: 'status_changed',
-          details: {
-            from: currentOrder.status,
-            to: status,
-            ...(approvedByUserId && {
-              actor_user_id: authUser.userId,
-              approved_by: approvedByUserId,
-              overridden_safeguards: overriddenSafeguards,
-              bill_ids: evaluatedBills.map((b) => b.id),
-              outstanding_amount: roundCurrency(totalOutstandingMinor / minorFactor),
-              outstanding_amounts: evaluatedBills.map((b) => ({
-                bill_id: b.id,
-                outstanding_amount: roundCurrency(b.unpaidBalanceMinor / minorFactor),
-                collected_amount: roundCurrency(b.effectiveCollectedMinor / minorFactor),
-              })),
-              collected_amount: roundCurrency(totalCollectedMinor / minorFactor),
-              ...(kitchenBlocksCompletion
-                ? { undelivered_items: undeliveredKitchenItems.map((i) => i.product_name) }
-                : {}),
-            }),
-            ...(status === 'cancelled' && reason ? { reason } : {}),
-          },
+          return {
+            updatedOrder,
+            orderItems,
+            table,
+            changed: true,
+            telegramQueued,
+            autoCompletedOrderId: txAutoCompletedOrderId,
+          };
         });
-
-        const updatedOrder = parseRowJson(
-          db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id),
-        ) as any;
-        const orderItems = attachEffectiveAddons(
-          db,
-          db
-            .prepare('SELECT * FROM order_items WHERE order_id = ?')
-            .all(req.params.id)
-            .map(parseItemJson) as any[],
-        );
-        const tableRow2 = updatedOrder.table_id
-          ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(updatedOrder.table_id) as any)
-          : null;
-        const table = tableRow2 ? { ...tableRow2, name: tableRow2.number } : null;
-        let telegramQueued = false;
-        if (status === 'cancelled') {
-          try {
-            telegramQueued = telegramAlerts.enqueueOrderCancelled(db, {
-              orderId: updatedOrder.id,
-              orderNumber: String(updatedOrder.order_number || updatedOrder.id),
-              orderType: String(updatedOrder.type || ''),
-              previousStatus: String(currentOrder.status || ''),
-              tableName: table?.name ?? null,
-              originalTotal: Number(currentOrder.total || 0),
-              items: orderItems,
-              actorUserId: authUser.userId,
-              approvedByUserId: approvedByUserId ?? null,
-              reason: typeof reason === 'string' ? reason : null,
-              cancelledAt: nowStr,
-              source: 'order_status',
-            });
-          } catch (err) {
-            console.warn('[Orders] Failed to enqueue Telegram cancellation alert:', err);
-          }
-        }
-        return { updatedOrder, orderItems, table, changed: true, telegramQueued };
-      });
 
       if (changed) {
         cloudSync.recordOrderChanged(req.params.id as string, `order.${status}`);
+        if (autoCompletedOrderId) {
+          cloudSync.recordOrderChanged(autoCompletedOrderId, 'order.completed');
+        }
         if (isUnreleasedOrderRow(updatedOrder)) {
           notifyOrderUpdated();
         } else {
@@ -4609,10 +4691,7 @@ router.patch(
         }
 
         if (order.table_id) {
-          db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-            nowStr,
-            order.table_id,
-          );
+          syncTableStatusFromOrders(db, order.table_id, nowStr);
         }
         return order.table_id;
       });
@@ -5063,12 +5142,11 @@ const handleOrderDiscount = asyncHandler(async (req: Request, res: Response) => 
       // Calculate discount amount
       let discountAmount = 0;
       if (discount_value > 0) {
-        if (discount_type === 'percentage') {
-          discountAmount = (totals.subtotal * discount_value) / 100;
-        } else {
-          discountAmount = Math.min(discount_value, totals.subtotal);
-        }
-        discountAmount = Number(discountAmount.toFixed(decimals));
+        const discountDec =
+          discount_type === 'percentage'
+            ? new Decimal(totals.subtotal).mul(discount_value).div(100)
+            : Decimal.min(discount_value, totals.subtotal);
+        discountAmount = discountDec.toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP).toNumber();
       }
 
       const engineCharges = resolveEngineCharges(currentOrder, totals.subtotal, discountAmount);
@@ -5137,7 +5215,11 @@ const handleOrderDiscount = asyncHandler(async (req: Request, res: Response) => 
             { statusCode: 409, diagnosticCode: 'below_collected_funds' },
           );
         }
-        const newBillBalance = Math.max(0, billTotal - billPaidAmount);
+        const newBillBalance = computeNonNegativeBalance(
+          billTotal,
+          billPaidAmount,
+          getCurrencyMinorUnitFactor(currency),
+        );
         const kitchenStatus = checkKitchenDeliveryStatus(
           db,
           String(req.params.id),
@@ -5553,16 +5635,23 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
       );
       const freshItemBaseTotal = currentItem.unit_price * currentItem.quantity + addonTotal;
 
-      let discountAmount: number;
+      let discountAmount = 0;
       if (discount_type === 'percentage') {
-        discountAmount = (freshItemBaseTotal * discount_value) / 100;
+        discountAmount = new Decimal(freshItemBaseTotal)
+          .mul(discount_value)
+          .div(100)
+          .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+          .toNumber();
       } else {
-        discountAmount = Math.min(discount_value, freshItemBaseTotal);
+        discountAmount = Decimal.min(discount_value, freshItemBaseTotal)
+          .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+          .toNumber();
       }
-      discountAmount = Number(discountAmount.toFixed(decimals));
 
       // Recalculate item subtotal after discount
-      const newSubtotal = Math.max(0, freshItemBaseTotal - discountAmount);
+      const newSubtotal = Decimal.max(0, new Decimal(freshItemBaseTotal).minus(discountAmount))
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       // Recalculate tax on discounted subtotal
       const product = db
@@ -5692,7 +5781,11 @@ const handleItemDiscount = asyncHandler(async (req: Request, res: Response) => {
             { statusCode: 409, diagnosticCode: 'below_collected_funds' },
           );
         }
-        const newBillBalance = Math.max(0, billTotal - billPaidAmount);
+        const newBillBalance = computeNonNegativeBalance(
+          billTotal,
+          billPaidAmount,
+          getCurrencyMinorUnitFactor(currency),
+        );
         const kitchenStatus = checkKitchenDeliveryStatus(
           db,
           String(req.params.id),
@@ -5874,10 +5967,12 @@ const handleItemPriceOverride = asyncHandler(async (req: Request, res: Response)
       );
       const baseTotal = override.price * currentItem.quantity + addonTotal;
       // An existing item discount stays, capped so the line never goes negative.
-      const itemDiscount = Number(
-        Math.min(Number(currentItem.discount_amount || 0), baseTotal).toFixed(decimals),
-      );
-      const newSubtotal = Math.max(0, Number((baseTotal - itemDiscount).toFixed(decimals)));
+      const itemDiscount = Decimal.min(Number(currentItem.discount_amount || 0), baseTotal)
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
+      const newSubtotal = Decimal.max(0, new Decimal(baseTotal).minus(itemDiscount))
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       const customer = currentOrder.customer_id
         ? ((db.prepare('SELECT * FROM customers WHERE id = ?').get(currentOrder.customer_id) as
@@ -6206,6 +6301,206 @@ function resolveEditedItemDiscountAmount(
     oldQuantity > 0 ? (existingDiscount * newQuantity) / oldQuantity : existingDiscount;
   return Math.min(itemBaseTotal, Number(scaled.toFixed(decimals)));
 }
+
+// Mark a single ready order item as served (service-staff surface).
+router.patch(
+  '/:id/items/:itemId/serve',
+  orderWriteRateLimit,
+  requirePermission('orders.status.update'),
+  (req: Request, res: Response) => {
+    try {
+      const orderId = String(req.params.id);
+      const itemId = String(req.params.itemId);
+      const actorId = String((req as Request & { user?: { userId?: string } }).user?.userId || '');
+      if (!actorId) return res.status(403).json({ error: 'Authentication required' });
+
+      const db = getDatabase();
+      const nowStr = now();
+
+      const { updatedOrder, orderItems, table, changed, reconciledEvent, autoCompletedOrderId } =
+        withTxn(() => {
+          const liveUser = db
+            .prepare('SELECT id, role, category_ids FROM users WHERE id = ? AND is_active = 1')
+            .get(actorId) as { id: string; role: string; category_ids: string | null } | undefined;
+          if (!liveUser || !hasPermission(actorId, 'orders.status.update')) {
+            throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+          }
+
+          const currentOrder = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId) as any;
+          if (!currentOrder) {
+            throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+          }
+          if (isUnreleasedOrderRow(currentOrder)) {
+            throw Object.assign(
+              new Error(
+                'Scheduled order must be released to the kitchen before updating item status.',
+              ),
+              { statusCode: 409, code: 'ORDER_NOT_RELEASED' },
+            );
+          }
+          if (['completed', 'cancelled'].includes(currentOrder.status)) {
+            throw Object.assign(new Error('Cannot update items on completed or cancelled orders'), {
+              statusCode: 400,
+            });
+          }
+
+          const currentItem = db
+            .prepare('SELECT * FROM order_items WHERE id = ? AND order_id = ?')
+            .get(itemId, orderId) as any;
+          if (!currentItem) {
+            throw Object.assign(new Error('Item not found in this order'), { statusCode: 404 });
+          }
+          if (isTerminalItemStatus(currentItem.status)) {
+            throw Object.assign(new Error('This item can no longer be marked as served'), {
+              statusCode: 400,
+            });
+          }
+
+          const categoryIds = hasRole(liveUser.role, ROLE_ACCESS.ownerManager)
+            ? []
+            : expandCategoryIdsWithSubcategories(db, parseCategoryIds(liveUser.category_ids));
+          const stationIds = getUserKdsStationIds(db, actorId);
+          const hasStationAssignments = hasUserKdsStationAssignments(db, actorId);
+          if (!stationIds || hasStationAssignments === null) {
+            throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+          }
+          if (hasStationAssignments && stationIds.length === 0) {
+            throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+          }
+          if (categoryIds.length > 0 || stationIds.length > 0) {
+            const stationScope = getKdsStationRoutingScope(db, stationIds, categoryIds);
+            if (!stationScope) {
+              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+            }
+            const itemProduct = currentItem.product_id
+              ? (db
+                  .prepare('SELECT category_id FROM products WHERE id = ?')
+                  .get(currentItem.product_id) as { category_id: string | null } | undefined)
+              : undefined;
+            const itemCategoryId = itemProduct?.category_id ?? null;
+            const orderStationRow = currentOrder.table_id
+              ? (db
+                  .prepare('SELECT kitchen_station_id FROM tables WHERE id = ?')
+                  .get(currentOrder.table_id) as { kitchen_station_id: string | null } | undefined)
+              : undefined;
+            const orderStationId = orderStationRow?.kitchen_station_id;
+            if (
+              categoryIds.length > 0 &&
+              (!itemCategoryId || !categoryIds.includes(String(itemCategoryId)))
+            ) {
+              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+            }
+            if (
+              stationIds.length > 0 &&
+              !isKdsStationItemAllowed(
+                stationIds,
+                stationScope.tablelessCategoryIds,
+                orderStationId,
+                itemCategoryId,
+                orderStationId
+                  ? stationScope.categoryIdsByStation[String(orderStationId)]
+                  : undefined,
+                stationScope.hasUnrestrictedStation,
+              )
+            ) {
+              throw Object.assign(new Error('Insufficient permissions'), { statusCode: 403 });
+            }
+          }
+
+          let itemChanged = false;
+          let txReconciled: { orderId: string; status: string } | null = null;
+          let txAutoCompleted: string | null = null;
+
+          if (currentItem.status !== 'served') {
+            const allowedFrom = isKdsEnabled() ? ['ready'] : ['pending', 'preparing', 'ready'];
+            if (!allowedFrom.includes(currentItem.status)) {
+              throw Object.assign(new Error('Only ready items can be marked as served'), {
+                statusCode: 409,
+                code: 'ITEM_NOT_READY',
+              });
+            }
+            const updateResult = db
+              .prepare(
+                "UPDATE order_items SET status = 'served', updated_at = ? WHERE id = ? AND order_id = ? AND status = ?",
+              )
+              .run(nowStr, itemId, orderId, currentItem.status);
+            if (updateResult.changes !== 1) {
+              throw Object.assign(new Error('Item status changed; refresh and try again'), {
+                statusCode: 409,
+                code: 'STATUS_CONFLICT',
+              });
+            }
+            itemChanged = true;
+
+            const reconcile = reconcileActiveOrderStatusFromItems(db, orderId, actorId);
+            if (reconcile.changed && reconcile.status) {
+              txReconciled = { orderId, status: reconcile.status };
+            }
+            if (completeSettledReleasedOrderIfServed(db, orderId, nowStr)) {
+              txAutoCompleted = orderId;
+            }
+            recordOrderAudit(db, {
+              orderId,
+              orderItemId: currentItem.id,
+              actorUserId: actorId,
+              action: 'item_served',
+              details: { from: currentItem.status, to: 'served' },
+            });
+          }
+
+          const refreshedOrder = parseRowJson(
+            db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId),
+          ) as any;
+          const items = attachEffectiveAddons(
+            db,
+            db
+              .prepare('SELECT * FROM order_items WHERE order_id = ?')
+              .all(orderId)
+              .map(parseItemJson) as any[],
+          );
+          const tableRow = refreshedOrder.table_id
+            ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(refreshedOrder.table_id) as any)
+            : null;
+          const tableObj = tableRow ? { ...tableRow, name: tableRow.number } : null;
+
+          return {
+            updatedOrder: refreshedOrder,
+            orderItems: items,
+            table: tableObj,
+            changed: itemChanged,
+            reconciledEvent: txReconciled,
+            autoCompletedOrderId: txAutoCompleted,
+          };
+        });
+
+      if (changed) {
+        if (reconciledEvent) {
+          try {
+            cloudSync.recordOrderChanged(
+              reconciledEvent.orderId,
+              `order.${reconciledEvent.status}`,
+            );
+          } catch {}
+        }
+        if (autoCompletedOrderId) {
+          try {
+            cloudSync.recordOrderChanged(autoCompletedOrderId, 'order.completed');
+          } catch {}
+        }
+        notifyKdsUpdate();
+      }
+
+      res.json({ order: Object.assign({}, updatedOrder, { items: orderItems, table }) });
+    } catch (error: any) {
+      res.locals.postHogError = error;
+      console.error('[API] Item serve error:', error);
+      res.status(error.statusCode || 500).json({
+        error: error.statusCode ? error.message : 'Could not mark item as served',
+        ...(error.code ? { code: error.code } : {}),
+      });
+    }
+  },
+);
 
 // Cancel or void an order item (frontend calls this)
 router.patch(
@@ -6543,10 +6838,7 @@ router.patch(
             orderId,
           );
           if (currentOrder.table_id) {
-            db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-              now(),
-              currentOrder.table_id,
-            );
+            syncTableStatusFromOrders(db, currentOrder.table_id, now());
           }
         } else {
           db.prepare(`
@@ -6625,9 +6917,7 @@ router.patch(
               actorUserId: actorId,
               approvedByUserId: approvedByUserId ?? null,
               reason:
-                typeof reason === 'string' && reason.trim()
-                  ? reason.trim()
-                  : 'All items cancelled',
+                typeof reason === 'string' && reason.trim() ? reason.trim() : 'All items cancelled',
               cancelledAt: updatedOrder.cancelled_at || now(),
               source: 'last_item_cancel',
             });

@@ -32,12 +32,43 @@ function countUsage(id: number): number {
   return Number(row.count || 0);
 }
 
+interface PaymentMethodRow {
+  id: number;
+  name: string;
+  is_active: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BillPaymentRow {
+  id: number;
+  payment_details: string;
+}
+
+interface PaymentLineRecord {
+  payment_method_id?: unknown;
+  method?: unknown;
+  [key: string]: unknown;
+}
+
+function errorMeta(error: unknown): { message: string; statusCode?: number } {
+  if (error instanceof Error) {
+    const withStatus = error as Error & { statusCode?: unknown };
+    return {
+      message: error.message,
+      statusCode: typeof withStatus.statusCode === 'number' ? withStatus.statusCode : undefined,
+    };
+  }
+  return { message: typeof error === 'string' ? error : '' };
+}
+
 function list(includeInactive = false) {
   const rows = getDatabase()
     .prepare(
       `SELECT * FROM payment_methods ${includeInactive ? '' : 'WHERE is_active = 1'} ORDER BY sort_order, id`,
     )
-    .all() as any[];
+    .all() as PaymentMethodRow[];
   return rows.map((row) => ({
     ...row,
     is_active: Boolean(row.is_active),
@@ -54,9 +85,9 @@ router.get('/merge-history', requirePermission('payment-methods.manage'), (_req,
 });
 
 router.get('/', requirePermission('payment-methods.view'), (req: Request, res: Response) => {
+  const userId = String((req as Request & { user?: { userId?: string } }).user?.userId || '');
   const includeInactive =
-    req.query.include_inactive === 'true' &&
-    hasPermission((req as any).user.userId, 'payment-methods.manage');
+    req.query.include_inactive === 'true' && hasPermission(userId, 'payment-methods.manage');
   res.json({ payment_methods: list(includeInactive) });
 });
 
@@ -76,13 +107,14 @@ router.post('/', requirePermission('payment-methods.manage'), (req: Request, res
     res.status(201).json({
       payment_method: list(true).find((row) => row.id === Number(result.lastInsertRowid)),
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     res.locals.postHogError = error;
-    const duplicate = String(error.message || '').includes('UNIQUE constraint');
-    res.status(duplicate ? 409 : error.statusCode || 500).json({
+    const { message, statusCode } = errorMeta(error);
+    const duplicate = message.includes('UNIQUE constraint');
+    res.status(duplicate ? 409 : statusCode || 500).json({
       error: duplicate
         ? 'A payment method with this name already exists'
-        : error.message || 'Unable to add payment method',
+        : message || 'Unable to add payment method',
     });
   }
 });
@@ -91,7 +123,9 @@ router.put('/:id', requirePermission('payment-methods.manage'), (req: Request, r
   try {
     const id = Number(req.params.id);
     const db = getDatabase();
-    const current = db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(id) as any;
+    const current = db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(id) as
+      | PaymentMethodRow
+      | undefined;
     if (!current) return res.status(404).json({ error: 'Payment method not found' });
     const name = req.body?.name === undefined ? current.name : normalizeName(req.body.name);
     const active =
@@ -109,13 +143,14 @@ router.put('/:id', requirePermission('payment-methods.manage'), (req: Request, r
         action: active ? 'enabled' : 'disabled',
       });
     res.json({ payment_method: list(true).find((row) => row.id === id) });
-  } catch (error: any) {
+  } catch (error: unknown) {
     res.locals.postHogError = error;
-    const duplicate = String(error.message || '').includes('UNIQUE constraint');
-    res.status(duplicate ? 409 : error.statusCode || 500).json({
+    const { message, statusCode } = errorMeta(error);
+    const duplicate = message.includes('UNIQUE constraint');
+    res.status(duplicate ? 409 : statusCode || 500).json({
       error: duplicate
         ? 'A payment method with this name already exists'
-        : error.message || 'Unable to update payment method',
+        : message || 'Unable to update payment method',
     });
   }
 });
@@ -144,44 +179,60 @@ router.post(
   (req: Request, res: Response) => {
     try {
       const sourceId = Number(req.params.id);
-      const targetType = req.body?.target_type === 'card' ? 'card' : 'custom';
+      const rawTargetType = req.body?.target_type;
+      if (rawTargetType !== 'card' && rawTargetType !== 'custom') {
+        return res.status(400).json({ error: 'Invalid merge target type' });
+      }
+      const targetType = rawTargetType;
       const targetId = targetType === 'custom' ? Number(req.body?.target_id) : null;
       if (
         !Number.isSafeInteger(sourceId) ||
-        (targetType === 'custom' && (!Number.isSafeInteger(targetId) || sourceId === targetId))
+        sourceId <= 0 ||
+        (targetType === 'custom' &&
+          (!Number.isSafeInteger(targetId) || Number(targetId) <= 0 || sourceId === targetId))
       ) {
         return res.status(400).json({ error: 'Choose a different merge target' });
       }
       const result = withTxn(() => {
         const db = getDatabase();
-        const source = db
-          .prepare('SELECT * FROM payment_methods WHERE id = ?')
-          .get(sourceId) as any;
+        const source = db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(sourceId) as
+          | PaymentMethodRow
+          | undefined;
         const target =
           targetType === 'card'
             ? null
-            : (db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(targetId) as any);
+            : (db.prepare('SELECT * FROM payment_methods WHERE id = ?').get(targetId) as
+                | PaymentMethodRow
+                | undefined);
         if (!source || (targetType === 'custom' && !target))
           throw Object.assign(new Error('Payment method not found'), { statusCode: 404 });
-        const targetName = targetType === 'card' ? 'Card' : target.name;
+        if (targetType === 'custom' && target && Number(target.is_active) !== 1) {
+          throw Object.assign(new Error('Target payment method must be active'), {
+            statusCode: 400,
+          });
+        }
+        const targetName = targetType === 'card' ? 'card' : String(target!.name).trim();
         const rows = db
           .prepare('SELECT id, payment_details FROM bills WHERE payment_details IS NOT NULL')
-          .all() as any[];
+          .all() as BillPaymentRow[];
         const update = db.prepare(
           'UPDATE bills SET payment_details = ?, updated_at = ? WHERE id = ?',
         );
         let affected = 0;
         for (const row of rows) {
-          let parsed: any;
+          let parsed: unknown;
           try {
             parsed = JSON.parse(row.payment_details);
           } catch {
             continue;
           }
-          const lines = Array.isArray(parsed) ? parsed : [parsed];
+          const lines = (
+            Array.isArray(parsed) ? parsed : [parsed]
+          ) as Array<PaymentLineRecord | null>;
           let changed = false;
           for (const line of lines) {
-            if (Number(line?.payment_method_id) !== sourceId) continue;
+            if (!line || typeof line !== 'object' || Number(line.payment_method_id) !== sourceId)
+              continue;
             line.method = targetName;
             if (targetType === 'card') delete line.payment_method_id;
             else line.payment_method_id = targetId;
@@ -217,11 +268,10 @@ router.post(
       });
       res.json({ merge: result, payment_methods: list(true) });
       void sendEvent('feature_used', { feature: 'custom_payment_methods', action: 'merged' });
-    } catch (error: any) {
+    } catch (error: unknown) {
       res.locals.postHogError = error;
-      res
-        .status(error.statusCode || 500)
-        .json({ error: error.message || 'Unable to merge payment methods' });
+      const { message, statusCode } = errorMeta(error);
+      res.status(statusCode || 500).json({ error: message || 'Unable to merge payment methods' });
     }
   },
 );

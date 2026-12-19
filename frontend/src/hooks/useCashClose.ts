@@ -22,6 +22,60 @@ import {
  *  are in tenant major units (minorFactor-divided); expectedCashCents is the
  *  integer-cents drawer expected figure. Do not rename fields — the backend
  *  contract is fixed by main/routes/reports.ts. */
+export interface DayShiftDetail {
+  id: number;
+  shift_number: number;
+  status: 'open' | 'closed';
+  business_date: string;
+  opened_by: string;
+  opened_by_name: string;
+  opened_at: string;
+  closed_by: string | null;
+  closed_by_name: string | null;
+  closed_at: string | null;
+  closure_id: number | null;
+  z_number: number | null;
+  opening_float_cents: number;
+  expected_cash_cents: number;
+  counted_cash_cents: number | null;
+  variance_cents: number | null;
+  gross_collected_cents: number;
+  refunded_cents: number;
+  net_collected_cents: number;
+  bill_count: number;
+  refund_count: number;
+  pay_in_cents: number;
+  pay_out_cents: number;
+  safe_drop_cents: number;
+  payment_methods: { method: string; count: number; total_cents: number }[];
+  staff_sales: {
+    user_id: string;
+    name: string;
+    role: string;
+    revenue_cents: number;
+    orderCount: number;
+  }[];
+  notes: string | null;
+}
+
+export interface DayShiftsSummary {
+  total_shifts: number;
+  open_shifts: number;
+  closed_shifts: number;
+  total_opening_float_cents: number;
+  total_gross_collected_cents: number;
+  total_refunded_cents: number;
+  total_net_collected_cents: number;
+  total_bill_count: number;
+  total_refund_count: number;
+  total_pay_in_cents: number;
+  total_pay_out_cents: number;
+  total_safe_drop_cents: number;
+  total_expected_cash_cents: number;
+  total_counted_cash_cents: number;
+  total_variance_cents: number;
+}
+
 interface XReport {
   businessDate: string;
   periodStart: string;
@@ -84,6 +138,13 @@ interface XReport {
     opened_by_name: string;
     opened_at: string;
   } | null;
+  dayShifts?: DayShiftDetail[];
+  dayShiftsSummary?: DayShiftsSummary | null;
+  unpaidOrders?: {
+    count: number;
+    bill_count: number;
+    pending_cents: number;
+  } | null;
 }
 
 /** Immutable close-of-day snapshot returned by POST /api/cash-closures and
@@ -133,7 +194,7 @@ interface ZReport {
  *  Extracted from the dashboard page so the page stays a tile layout;
  *  the modal UI lives in CashCloseModal. */
 export function useCashClose() {
-  const { currentTenant } = useAuthStore();
+  const { currentTenant, user } = useAuthStore();
   const t = useTranslations('dashboard');
   const tCommon = useTranslations('common');
   const tPrint = useTranslations('print');
@@ -188,6 +249,7 @@ export function useCashClose() {
   const [refXToken, setRefXToken] = useState(xToken);
   const [openingFloatInput, setOpeningFloatInput] = useState('');
   const [countedInput, setCountedInput] = useState('');
+  const [notesInput, setNotesInput] = useState('');
   const [submittingClose, setSubmittingClose] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   // F4: local override of `xReport.alreadyClosed` for the case where the
@@ -196,6 +258,9 @@ export function useCashClose() {
   // pre-existing 409 path would loop). Mirrors the X-report flag locally.
   const [alreadyClosedOverride, setAlreadyClosedOverride] = useState(false);
   const [closedZ, setClosedZ] = useState<ZReport | null>(null);
+  const [dayShifts, setDayShifts] = useState<DayShiftDetail[]>([]);
+  const [dayShiftsSummary, setDayShiftsSummary] = useState<DayShiftsSummary | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const [printingZ, setPrintingZ] = useState(false);
   const [hasPrintedFresh, setHasPrintedFresh] = useState(false);
   const [hydratedZ, setHydratedZ] = useState(false);
@@ -248,6 +313,10 @@ export function useCashClose() {
         if (!isActive()) return;
         setXReport(res.data.xReport);
         const xr = res.data.xReport;
+        if (Array.isArray(xr?.dayShifts)) {
+          setDayShifts(xr.dayShifts);
+          setDayShiftsSummary(xr.dayShiftsSummary ?? null);
+        }
         // F3: prior close is now part of the X envelope. Prefill the
         // opening-float input ONLY on a clean X fetch (xError stays null
         // here) and ONLY when the backend reports a prior close. The
@@ -268,12 +337,9 @@ export function useCashClose() {
             );
             setAlreadyClosedOverride(false);
           } else {
-            // F1: no prior close for this date — reset the prefill so a
-            // POST cannot submit a stale value from a previously-closed
-            // day, and clear any stale alreadyClosed override (a 409 on
-            // day A must not leave a false closed banner + disabled
-            // submit on unclosed day B).
-            setOpeningFloatInput('');
+            // Default to "0" so the operator does not hit a silently disabled
+            // close button when no prior close exists (matches noPriorCloseHint).
+            setOpeningFloatInput('0');
             setAlreadyClosedOverride(false);
           }
         }
@@ -287,6 +353,10 @@ export function useCashClose() {
               if (!isActive()) return;
               if (zRes.data?.zReport) {
                 setClosedZ(zRes.data.zReport);
+                if (Array.isArray(zRes.data.dayShifts)) {
+                  setDayShifts(zRes.data.dayShifts);
+                  setDayShiftsSummary(zRes.data.dayShiftsSummary ?? null);
+                }
                 setHasPrintedFresh(false);
                 setHydratedZ(true);
               }
@@ -336,7 +406,17 @@ export function useCashClose() {
       });
     return () => controller.abort();
     // oxlint-disable-next-line react-hooks/exhaustive-deps
-  }, [closeOpen, openToken, businessDate, selectedSessionId]);
+  }, [closeOpen, openToken, businessDate, selectedSessionId, refreshTick]);
+
+  // Automatically refresh X report while modal is open if a shift is closed.
+  useEffect(() => {
+    if (!closeOpen || typeof window === 'undefined') return;
+    const onShiftChanged = () => {
+      setRefreshTick((n) => n + 1);
+    };
+    window.addEventListener('flo-shift-changed', onShiftChanged);
+    return () => window.removeEventListener('flo-shift-changed', onShiftChanged);
+  }, [closeOpen]);
 
   // Reset modal state at the start of each new open (React-recommended
   // pattern for "adjusting state when a prop changes" — the equivalent of
@@ -356,8 +436,11 @@ export function useCashClose() {
     setSelectedSessionId(null);
     setOpeningFloatInput('');
     setCountedInput('');
+    setNotesInput('');
     setSubmitError(null);
     setClosedZ(null);
+    setDayShifts([]);
+    setDayShiftsSummary(null);
     setHasPrintedFresh(false);
     setHydratedZ(false);
     setCloseStep(1);
@@ -376,8 +459,11 @@ export function useCashClose() {
     setXError(null);
     setXReport(null);
     setCountedInput('');
+    setNotesInput('');
     setSubmitError(null);
     setClosedZ(null);
+    setDayShifts([]);
+    setDayShiftsSummary(null);
     setHasPrintedFresh(false);
     setHydratedZ(false);
     // Date is part of xToken, so a change here jumps the wizard back to
@@ -401,10 +487,19 @@ export function useCashClose() {
     setCloseStep(3);
   }
 
-  const openCloseModal = useCallback((view: 'x-report' | 'z-report' | null = null) => {
-    setEntryView(view);
-    setOpenToken((n) => n + 1);
-    setCloseOpen(true);
+  const openCloseModal = useCallback(
+    (view: 'x-report' | 'z-report' | null = null, targetDate?: string) => {
+      setEntryView(view);
+      if (targetDate && /^\d{4}-\d{2}-\d{2}$/.test(targetDate)) {
+        setDateOverride(targetDate);
+      }
+      setOpenToken((n) => n + 1);
+      setCloseOpen(true);
+    },
+    [],
+  );
+  const refreshXReport = useCallback(() => {
+    setRefreshTick((n) => n + 1);
   }, []);
   // Close-another-day entry point from the stored-Z view. The reset block
   // above (driven by `openToken !== resetToken`) already wipes closedZ,
@@ -591,14 +686,34 @@ export function useCashClose() {
     setSubmittingClose(true);
     setSubmitError(null);
     try {
+      const effectiveOpeningFloatCents =
+        xReport.openingFloatCents !== null ? xReport.openingFloatCents : openingFloatCents;
+      const trimmedNotes = notesInput.trim();
       const res = await api.post('/cash-closures', {
         business_date: businessDate,
-        opening_float_cents: openingFloatCents,
+        opening_float_cents: effectiveOpeningFloatCents,
         counted_cash_cents: countedCashCents,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
       });
-      setClosedZ(res.data.zReport);
+      const zPayload = res.data.zReport as ZReport;
+      setClosedZ({
+        ...zPayload,
+        closed_by_name: zPayload.closed_by_name || user?.name || zPayload.closed_by,
+      });
+      if (Array.isArray(res.data.dayShifts)) {
+        setDayShifts(res.data.dayShifts);
+        setDayShiftsSummary(res.data.dayShiftsSummary ?? null);
+      }
       setHydratedZ(false);
       setCloseStep(3);
+      toast.success(t('dayClosedSuccess', { zNumber: zPayload.z_number }));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('flo-day-closed', {
+            detail: { businessDate, zReport: zPayload },
+          }),
+        );
+      }
     } catch (err: unknown) {
       if (axios.isAxiosError(err) && err.response?.status === 409) {
         const data = err.response.data as {
@@ -616,14 +731,30 @@ export function useCashClose() {
                 })
               : data.error || t('dayCloseOpenShiftBlocksGeneric'),
           );
+        } else if (data?.display_code === 'opening_float_mismatch') {
+          setSubmitError(t('openingFloatMismatchError'));
+          setRefreshTick((n) => n + 1);
         } else {
           // The backend's 409 carries alreadyClosed; surface the message and
-          // keep the form so the operator can retry once they have the prior Z.
+          // hydrate the stored Z report so the user sees the closed day immediately.
           setSubmitError(t('alreadyClosed'));
-          // F4: the X report still says alreadyClosed:false until it re-fetches.
-          // Set the local override so the Submit button disables immediately and
-          // the alreadyClosed banner shows without waiting for a re-fetch.
           setAlreadyClosedOverride(true);
+          api
+            .get('/reports/z-report', { params: { date: businessDate } })
+            .then((zRes) => {
+              if (zRes.data?.zReport) {
+                setClosedZ(zRes.data.zReport);
+                if (Array.isArray(zRes.data.dayShifts)) {
+                  setDayShifts(zRes.data.dayShifts);
+                  setDayShiftsSummary(zRes.data.dayShiftsSummary ?? null);
+                }
+                setHydratedZ(true);
+                setCloseStep(3);
+              }
+            })
+            .catch(() => {
+              /* fallback to alreadyClosed banner */
+            });
         }
       } else {
         const msg = axios.isAxiosError(err)
@@ -691,6 +822,8 @@ export function useCashClose() {
     setOpeningFloatInput,
     countedInput,
     setCountedInput,
+    notesInput,
+    setNotesInput,
     submittingClose,
     submitError,
     alreadyClosedOverride,
@@ -699,6 +832,9 @@ export function useCashClose() {
     expectedCashTotalCents,
     varianceCents,
     closedZ,
+    dayShifts,
+    dayShiftsSummary,
+    refreshXReport,
     printingZ,
     exportingReport,
     exportReport,

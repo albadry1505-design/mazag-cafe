@@ -3,6 +3,7 @@ import expressRateLimit from 'express-rate-limit';
 import { isAllowedPrivateIp } from '../middleware/security';
 import { getDatabase, now, withTxn } from '../db';
 import { requirePermission } from '../services/authorization';
+import { syncTableStatusFromOrders } from '../services/tables';
 import { randomUUID } from 'crypto';
 import {
   validateItemNotes,
@@ -336,7 +337,7 @@ router.delete(
   requirePermission('held-orders.manage'),
   (req: Request, res: Response) => {
     try {
-      const tableId = req.params.tableId;
+      const tableId = String(req.params.tableId || '');
       const expectedHeldOrderId =
         typeof req.query.heldOrderId === 'string' && req.query.heldOrderId.length > 0
           ? req.query.heldOrderId
@@ -355,9 +356,7 @@ router.delete(
           .get(tableId) as { id: string } | undefined;
         if (existing && existing.id === expectedHeldOrderId) {
           db.prepare('DELETE FROM held_orders WHERE table_id = ?').run(tableId);
-          db.prepare(
-            'UPDATE tables SET status = ?, updated_at = ? WHERE id = ? AND status = ?',
-          ).run(TABLE_STATUS_AVAILABLE, now(), tableId, TABLE_STATUS_HELD);
+          syncTableStatusFromOrders(db, tableId, now(), TABLE_STATUS_AVAILABLE);
           deleted = true;
         }
       });

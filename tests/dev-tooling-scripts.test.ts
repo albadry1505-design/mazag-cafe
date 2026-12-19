@@ -547,12 +547,8 @@ process.exit(suite === 'test:failing-suite' ? 1 : 0);
     );
   }
 
-  const suitePattern = /(?:bash\s+tests\/run-test\.sh\s+)?npm\s+run\s+(test:[\w-]+)/g;
-  const allSuites: string[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = suitePattern.exec(testScript)) !== null) {
-    if (!allSuites.includes(match[1])) allSuites.push(match[1]);
-  }
+  const { extractOrderedSuites } = require(shardScript);
+  const allSuites: string[] = extractOrderedSuites(realPkg.scripts, 'test');
 
   assert.ok(
     allSuites.length >= 90,

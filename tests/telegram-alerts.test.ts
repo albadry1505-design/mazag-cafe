@@ -36,25 +36,22 @@ process.env.JWT_SECRET = 'test-secret-telegram-alerts';
 
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-const {
-  initTestDb,
-  createApp,
-  startServer,
-  api,
-  closeDatabase,
-  now,
-} = require('./helpers/test-setup') as typeof import('./helpers/test-setup');
+const { initTestDb, createApp, startServer, api, closeDatabase, now } =
+  require('./helpers/test-setup') as typeof import('./helpers/test-setup');
 const { getJWTSecret } = require('../main/routes/auth') as typeof import('../main/routes/auth');
-const { runHealthCheck } = require('../main/services/schema-health') as typeof import('../main/services/schema-health');
-const {
-  telegramAlerts,
-  setTelegramApiBaseUrlForTests,
-} = require('../main/services/telegram') as typeof import('../main/services/telegram');
-const { telegramRoutes } = require('../main/routes/telegram') as typeof import('../main/routes/telegram');
+const { runHealthCheck } =
+  require('../main/services/schema-health') as typeof import('../main/services/schema-health');
+const { telegramAlerts, setTelegramApiBaseUrlForTests } =
+  require('../main/services/telegram') as typeof import('../main/services/telegram');
+const { telegramRoutes } =
+  require('../main/routes/telegram') as typeof import('../main/routes/telegram');
 const { orderRoutes } = require('../main/routes/orders') as typeof import('../main/routes/orders');
-const { heldOrderRoutes } = require('../main/routes/held-orders') as typeof import('../main/routes/held-orders');
-const { settingsRoutes } = require('../main/routes/settings') as typeof import('../main/routes/settings');
-const { databaseRoutes } = require('../main/routes/database') as typeof import('../main/routes/database');
+const { heldOrderRoutes } =
+  require('../main/routes/held-orders') as typeof import('../main/routes/held-orders');
+const { settingsRoutes } =
+  require('../main/routes/settings') as typeof import('../main/routes/settings');
+const { databaseRoutes } =
+  require('../main/routes/database') as typeof import('../main/routes/database');
 
 async function startMockTelegramServer() {
   const sentMessages: Array<{
@@ -218,7 +215,11 @@ async function run() {
     const cashierPutRes = await api(baseUrl, '/api/telegram/config', {
       method: 'PUT',
       headers: cashierHeaders,
-      body: { enabled: true, bot_token: '123456:ABCdefGHIjklMNOpqrSTUvwxYZ1234', admin_chat_id: '99887766' },
+      body: {
+        enabled: true,
+        bot_token: '123456:ABCdefGHIjklMNOpqrSTUvwxYZ1234',
+        admin_chat_id: '99887766',
+      },
     });
     assert.equal(cashierPutRes.status, 403);
 
@@ -260,7 +261,10 @@ async function run() {
     const storedTokenRow = db
       .prepare("SELECT value FROM settings WHERE key = 'telegram_bot_token'")
       .get() as { value: string };
-    assert.ok(storedTokenRow.value.startsWith('enc:v1:'), 'Bot token must be encrypted with safeStorage');
+    assert.ok(
+      storedTokenRow.value.startsWith('enc:v1:'),
+      'Bot token must be encrypted with safeStorage',
+    );
 
     // Direct /api/settings/telegram_bot_token read must be blocked with 403
     const directReadRes = await api(baseUrl, '/api/settings/telegram_bot_token', {
@@ -286,7 +290,9 @@ async function run() {
     assert.equal(testRes.data.ok, true);
     assert.equal(mockTg.sentMessages.length, 1);
     assert.equal(mockTg.sentMessages[0].chat_id, adminChatId);
-    assert.ok(mockTg.sentMessages[0].path.includes(`/bot${encodeURIComponent(secretToken)}/sendMessage`));
+    assert.ok(
+      mockTg.sentMessages[0].path.includes(`/bot${encodeURIComponent(secretToken)}/sendMessage`),
+    );
     assert.ok(mockTg.sentMessages[0].text.includes('رسالة تجريبية'));
 
     // 6. Direct ongoing order cancellation (pending -> cancelled) triggers Telegram alert
@@ -406,7 +412,10 @@ async function run() {
     const msg3 = mockTg.sentMessages[3];
     assert.ok(msg3.text.includes(`#${order3.order_number}`));
     assert.ok(msg3.text.includes('Espresso'));
-    assert.ok(!msg3.text.includes('0.00'), 'Last-item cancel must preserve non-zero pre-cancel total');
+    assert.ok(
+      !msg3.text.includes('0.00'),
+      'Last-item cancel must preserve non-zero pre-cancel total',
+    );
 
     // 9. Held-order deletion and completed-order cancel rejection must NOT trigger alerts
     const holdRes = await api(baseUrl, '/api/held-orders', {
@@ -474,11 +483,15 @@ async function run() {
       headers: cashierHeaders,
       body: { status: 'cancelled', reason: 'انقطاع النت وقتها' },
     });
-    assert.equal(cancelOrder5.status, 200, 'Order cancel must succeed even when Telegram is unreachable');
+    assert.equal(
+      cancelOrder5.status,
+      200,
+      'Order cancel must succeed even when Telegram is unreachable',
+    );
 
     await waitForCondition(() => {
       const row = db
-        .prepare("SELECT status, last_error FROM telegram_notification_outbox WHERE order_id = ?")
+        .prepare('SELECT status, last_error FROM telegram_notification_outbox WHERE order_id = ?')
         .get(order5.id) as { status: string; last_error: string | null } | undefined;
       return Boolean(row && row.status === 'failed');
     });
@@ -543,7 +556,11 @@ async function run() {
     });
     assert.equal(cancelOrder6.status, 200);
     await new Promise((r) => setTimeout(r, 100));
-    assert.equal(mockTg.sentMessages.length, 5, 'Must not make outbound requests while offline_mode is on');
+    assert.equal(
+      mockTg.sentMessages.length,
+      5,
+      'Must not make outbound requests while offline_mode is on',
+    );
 
     const statusWhileOffline = await api(baseUrl, '/api/telegram/status', {
       headers: ownerHeaders,
@@ -566,6 +583,78 @@ async function run() {
     });
     assert.equal(statusAfterReconnect.data.pending_count, 0);
     assert.equal(statusAfterReconnect.data.failed_count, 0);
+
+    // 12. Poison-pill 400 marks row 'dead' without blocking subsequent alerts, and raw HTML escapes before truncation
+    mockTg.setFailMode({ status: 400, description: "Bad Request: can't parse entities" });
+    const createOrder7 = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: cashierHeaders,
+      body: { type: 'takeaway', items: [{ product_id: 'prod-tg-1', quantity: 1 }] },
+    });
+    assert.equal(createOrder7.status, 201);
+    const order7 = createOrder7.data.order;
+
+    const cancelOrder7 = await api(baseUrl, `/api/orders/${order7.id}/status`, {
+      method: 'PATCH',
+      headers: cashierHeaders,
+      body: { status: 'cancelled', reason: 'Bad <entity' },
+    });
+    assert.equal(cancelOrder7.status, 200);
+    await waitForCondition(() => {
+      const row = db
+        .prepare(
+          'SELECT status, attempt_count FROM telegram_notification_outbox WHERE order_id = ?',
+        )
+        .get(order7.id) as { status: string; attempt_count: number } | undefined;
+      return row?.status === 'dead';
+    });
+
+    // Clear 400 error so subsequent alert with special HTML characters + oversized lines delivers cleanly
+    mockTg.setFailMode(null);
+    const longProdName = `LongItem <script>&" ${'Y'.repeat(280)}`;
+    db.prepare(
+      `INSERT INTO products (id, category_id, name, price, is_active, created_at, updated_at)
+       VALUES ('prod-tg-long', 'cat-tg', ?, 25, 1, ?, ?)`,
+    ).run(longProdName, now(), now());
+    const createOrder8 = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      headers: cashierHeaders,
+      body: {
+        type: 'takeaway',
+        items: Array.from({ length: 15 }, (_, i) => ({
+          product_id: 'prod-tg-long',
+          quantity: 1,
+          special_instructions: `Item#${i} <tag>&"note"`,
+        })),
+      },
+    });
+    assert.equal(createOrder8.status, 201);
+    const order8 = createOrder8.data.order;
+    const cancelOrder8 = await api(baseUrl, `/api/orders/${order8.id}/status`, {
+      method: 'PATCH',
+      headers: cashierHeaders,
+      body: { status: 'cancelled', reason: 'HTML <script> & "escape"' },
+    });
+    assert.equal(cancelOrder8.status, 200);
+
+    await waitForCondition(() => mockTg.sentMessages.length === 7);
+    const sentHtml = mockTg.sentMessages[6].text;
+    assert.ok(
+      sentHtml.length <= 4096,
+      `Truncated Telegram message must fit 4096 chars, got ${sentHtml.length}`,
+    );
+    assert.ok(!sentHtml.includes('<script>'), 'Raw <script> tag must be escaped before send');
+    assert.ok(sentHtml.includes('&lt;script&gt;'), 'Reason HTML must be escaped');
+
+    const statusWithDead = await api(baseUrl, '/api/telegram/status', {
+      headers: ownerHeaders,
+    });
+    assert.equal(statusWithDead.data.pending_count, 0);
+    assert.equal(
+      statusWithDead.data.failed_count,
+      1,
+      'Dead outbox row must surface in failed_count summary',
+    );
 
     console.log('ALL TELEGRAM ALERTS TESTS PASSED');
   } finally {

@@ -10,6 +10,10 @@ import { parsePhoneE164, stripPhoneDigits } from '../lib/phone';
 import { validateCustomerAddress } from './orders-validation';
 import { TERMINAL_ITEM_STATUSES } from '../../shared/order-item-status';
 import { ACTIVE_CATEGORIES_CTE_CLAUSES } from './categories';
+import {
+  computeCustomerWalletBalance,
+  computeCustomerWalletBalancesMap,
+} from '../services/loyalty';
 
 export function parseCustomer(c: any): any {
   if (!c) return c;
@@ -106,22 +110,7 @@ function findCustomerByCanonicalOrLegacyPhone(
 
 export function getWalletBalance(customerId: string | number | null): number {
   if (!customerId) return 0;
-  const db = getDatabase();
-  const credits = db
-    .prepare(`
-    SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger
-    WHERE customer_id = ? AND type = 'credit'
-  `)
-    .get(customerId) as { total: number };
-
-  const debits = db
-    .prepare(`
-    SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger
-    WHERE customer_id = ? AND type = 'debit'
-  `)
-    .get(customerId) as { total: number };
-
-  return Math.max(0, credits.total - debits.total);
+  return computeCustomerWalletBalance(getDatabase(), customerId);
 }
 
 export const CUSTOMER_TOP_ITEMS_LIMIT = 5;
@@ -300,7 +289,7 @@ router.get(
   (req: Request, res: Response) => {
     try {
       const db = getDatabase();
-      // Aggregate customer order and wallet stats using CTEs and indexes.
+      // Aggregate customer order stats using CTEs and indexes; compute wallet_balance via canonical loyalty helper.
       let query = `
       WITH order_stats AS (
         SELECT customer_id,
@@ -310,28 +299,14 @@ router.get(
         FROM orders
         WHERE customer_id IS NOT NULL
         GROUP BY customer_id
-      ),
-      ledger_credits AS (
-        SELECT customer_id, COALESCE(SUM(amount), 0) AS credits
-        FROM loyalty_ledger
-        WHERE type = 'credit'
-        GROUP BY customer_id
-      ),
-      ledger_debits AS (
-        SELECT customer_id, COALESCE(SUM(amount), 0) AS debits
-        FROM loyalty_ledger
-        WHERE type = 'debit'
-        GROUP BY customer_id
       )
       SELECT c.*,
         COALESCE(os.visits_count, 0) as visits_count,
         COALESCE(os.total_spent, 0) as total_spent,
-        MAX(0, COALESCE(lc.credits, 0) - COALESCE(ld.debits, 0)) as wallet_balance,
+        0 as wallet_balance,
         os.last_visit_at
       FROM customers c
       LEFT JOIN order_stats os ON os.customer_id = c.id
-      LEFT JOIN ledger_credits lc ON lc.customer_id = c.id
-      LEFT JOIN ledger_debits ld ON ld.customer_id = c.id
       WHERE c.is_active = 1
     `;
       const params: any[] = [];
@@ -372,13 +347,14 @@ router.get(
         phone: 'c.phone_digits',
         visits: 'visits_count',
         spent: 'total_spent',
-        loyalty: 'wallet_balance',
+        loyalty: 'c.name COLLATE NOCASE',
         last_visit: 'last_visit_at',
       };
 
       const orderBy = allowedSortFields[sortField] || 'c.name COLLATE NOCASE';
       query += ` ORDER BY ${orderBy} ${sortOrder}`;
 
+      let limit = 200;
       if (req.query.per_page !== undefined) {
         const rawPerPage = String(req.query.per_page).trim();
         if (!/^\d+$/.test(rawPerPage)) {
@@ -394,14 +370,35 @@ router.get(
             .status(400)
             .json({ error: 'Invalid per_page parameter. Must be a positive integer.' });
         }
-        const limit = Math.min(parsed, 500);
-        query += ` LIMIT ${limit}`;
-      } else {
-        // Default to 200 customers when per_page is omitted.
-        query += ` LIMIT 200`;
+        limit = Math.min(parsed, 500);
       }
 
-      const customers = db.prepare(query).all(...params);
+      if (sortField !== 'loyalty') {
+        query += ` LIMIT ${limit}`;
+      }
+
+      const rawCustomers = db.prepare(query).all(...params) as Array<
+        Record<string, any> & { id: string; name: string; wallet_balance: number }
+      >;
+      const balanceMap = computeCustomerWalletBalancesMap(
+        db,
+        rawCustomers.map((c) => c.id),
+      );
+      let customers = rawCustomers.map((c) => ({
+        ...c,
+        wallet_balance: balanceMap.get(String(c.id)) ?? 0,
+      }));
+      if (sortField === 'loyalty') {
+        customers.sort((a, b) => {
+          const diff =
+            sortOrder === 'DESC'
+              ? b.wallet_balance - a.wallet_balance
+              : a.wallet_balance - b.wallet_balance;
+          if (diff !== 0) return diff;
+          return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+        customers = customers.slice(0, limit);
+      }
       res.json({ data: customers });
     } catch (error: any) {
       res.locals.postHogError = error;

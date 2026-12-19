@@ -397,7 +397,7 @@ export default function RefundModal({
   const selectedItem = eligibleItems.find((i) => i.id === itemId) || null;
   const amountValue =
     scope === 'item' && selectedItem
-      ? toDisplayUnit(Number(selectedItem.total))
+      ? toDisplayUnit(Number(selectedItem.refundable_total ?? selectedItem.total))
       : parseFloat(amount) || 0;
 
   const canSubmit =
@@ -545,7 +545,7 @@ export default function RefundModal({
                 {eligibleItems.map((item) => (
                   <option key={item.id} value={item.id}>
                     {formatItemHeading(item.product_name, item.variant_selection)} —{' '}
-                    {formatCurrency(Number(item.total))}
+                    {formatCurrency(Number(item.refundable_total ?? item.total))}
                   </option>
                 ))}
               </select>
@@ -645,11 +645,12 @@ export default function RefundModal({
                   ? t('refundApprovalSetupOwner')
                   : t('refundApprovalSetupStaff')}
               </p>
-              {hasRole(currentTenant?.role, ROLE_ACCESS.owner) && !HIDE_STAFF_SECTIONS_TEMPORARILY && (
-                <Link href="/staff" className="mt-1 inline-block font-medium underline">
-                  {t('refundOpenStaff')}
-                </Link>
-              )}
+              {hasRole(currentTenant?.role, ROLE_ACCESS.owner) &&
+                !HIDE_STAFF_SECTIONS_TEMPORARILY && (
+                  <Link href="/staff" className="mt-1 inline-block font-medium underline">
+                    {t('refundOpenStaff')}
+                  </Link>
+                )}
             </div>
           )}
 

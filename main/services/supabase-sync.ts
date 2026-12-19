@@ -12,6 +12,7 @@ import {
 } from '../db';
 import { resolveRegionalSnapshot } from '../countries';
 import { assertOnlineAllowed, getOfflineModeAbortSignal, isOfflineMode } from './offline-mode';
+import { decryptSecret, encryptSecret } from '../security/safe-secret';
 
 const FLUSH_INTERVAL_MS = 3_000;
 const REQUEST_TIMEOUT_MS = 12_000;
@@ -77,7 +78,7 @@ export interface SupabaseSyncStatus {
 }
 
 function isLocalUrl(url: URL): boolean {
-  return ['localhost', '127.0.0.1', '::1'].includes(url.hostname);
+  return ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname);
 }
 
 export function normalizeSupabaseUrl(raw: string): string {
@@ -203,14 +204,12 @@ export class SupabaseSyncService {
     const db = getDatabase();
     const current = this.readConfig(db);
 
-    const nextEnabled =
-      input.enabled !== undefined ? Boolean(input.enabled) : current.enabled;
+    const nextEnabled = input.enabled !== undefined ? Boolean(input.enabled) : current.enabled;
     const nextUrl =
       input.supabase_url !== undefined
         ? normalizeSupabaseUrl(input.supabase_url)
         : current.supabaseUrl;
-    const nextStoreId =
-      input.store_id !== undefined ? input.store_id.trim() : current.storeId;
+    const nextStoreId = input.store_id !== undefined ? input.store_id.trim() : current.storeId;
     if (nextStoreId && !UUID_RE.test(nextStoreId)) {
       throw new Error('Store ID must be a valid UUID');
     }
@@ -223,8 +222,7 @@ export class SupabaseSyncService {
       throw new Error('Supabase URL, Store ID, and Sync Token are required to enable sync');
     }
 
-    const destinationChanged =
-      nextUrl !== current.supabaseUrl || nextStoreId !== current.storeId;
+    const destinationChanged = nextUrl !== current.supabaseUrl || nextStoreId !== current.storeId;
 
     const entries: Record<string, string> = {
       supabase_sync_enabled: nextEnabled ? '1' : '0',
@@ -233,7 +231,7 @@ export class SupabaseSyncService {
       supabase_last_error: '',
     };
     if (tokenProvided) {
-      entries.supabase_sync_token = nextToken;
+      entries.supabase_sync_token = encryptSecret(nextToken, 'SupabaseSync');
     }
     if (destinationChanged) {
       entries.supabase_initial_backfill_done = '0';
@@ -246,8 +244,7 @@ export class SupabaseSyncService {
         db.prepare('DELETE FROM supabase_sync_outbox').run();
       }
       if (nextEnabled && nextUrl && nextStoreId && nextToken) {
-        const shouldBackfill =
-          destinationChanged || !current.initialBackfillDone;
+        const shouldBackfill = destinationChanged || !current.initialBackfillDone;
         if (shouldBackfill) {
           this.enqueueBackfill(db);
         }
@@ -378,11 +375,13 @@ export class SupabaseSyncService {
     return queued;
   }
 
-  async flushOutbox(options: {
-    ignoreEnabledFlag?: boolean;
-    ignoreBackoff?: boolean;
-    signal?: AbortSignal;
-  } = {}): Promise<void> {
+  async flushOutbox(
+    options: {
+      ignoreEnabledFlag?: boolean;
+      ignoreBackoff?: boolean;
+      signal?: AbortSignal;
+    } = {},
+  ): Promise<void> {
     if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
     if (this.flushPromise) return this.flushPromise;
 
@@ -422,7 +421,9 @@ export class SupabaseSyncService {
 
           if (rows.length === 0) {
             const totalRemaining = (
-              db.prepare('SELECT COUNT(*) AS cnt FROM supabase_sync_outbox').get() as { cnt: number }
+              db.prepare('SELECT COUNT(*) AS cnt FROM supabase_sync_outbox').get() as {
+                cnt: number;
+              }
             ).cnt;
             if (totalRemaining === 0 && !cfg.initialBackfillDone) {
               this.upsertSettings(db, { supabase_initial_backfill_done: '1' });
@@ -493,11 +494,29 @@ export class SupabaseSyncService {
                 ? data.server_time
                 : new Date().toISOString();
 
+            const appliedIdsSet = Array.isArray(data.applied_ids)
+              ? new Set(
+                  data.applied_ids.filter(
+                    (id): id is number => typeof id === 'number' && Number.isInteger(id),
+                  ),
+                )
+              : null;
+            const appliedRows = appliedIdsSet
+              ? rows.filter(
+                  (entry) => entry.entity_type === 'store_profile' || appliedIdsSet.has(entry.id),
+                )
+              : rows;
+            const rejectedRows = appliedIdsSet
+              ? rows.filter(
+                  (entry) => entry.entity_type !== 'store_profile' && !appliedIdsSet.has(entry.id),
+                )
+              : [];
+
             db.transaction(() => {
               const delStmt = db.prepare(
                 'DELETE FROM supabase_sync_outbox WHERE id = ? AND change_seq = ?',
               );
-              for (const entry of rows) {
+              for (const entry of appliedRows) {
                 delStmt.run(entry.id, entry.change_seq);
               }
               const remaining = (
@@ -507,10 +526,20 @@ export class SupabaseSyncService {
               ).cnt;
               this.upsertSettings(db, {
                 supabase_last_sync_at: serverTime,
-                supabase_last_error: '',
+                supabase_last_error:
+                  rejectedRows.length > 0
+                    ? sanitizeErrorMessage(
+                        `${rejectedRows.length} row(s) rejected by cloud ingest validation`,
+                      )
+                    : '',
                 ...(remaining === 0 ? { supabase_initial_backfill_done: '1' } : {}),
               });
             })();
+
+            if (rejectedRows.length > 0) {
+              this.markBatchFailed(db, rejectedRows, 'Rejected by cloud ingest validation');
+              return;
+            }
 
             if (rows.length < BATCH_SIZE) {
               return;
@@ -613,7 +642,9 @@ export class SupabaseSyncService {
       case 'staff':
         return (
           (db
-            .prepare('SELECT id, name, role, is_active, created_at, updated_at FROM users WHERE id = ?')
+            .prepare(
+              'SELECT id, name, role, is_active, created_at, updated_at FROM users WHERE id = ?',
+            )
             .get(entityId) as Record<string, unknown> | undefined) ?? null
         );
       case 'categories':
@@ -717,8 +748,9 @@ export class SupabaseSyncService {
             .prepare(
               'SELECT bill_id, order_item_id, quantity FROM bill_items WHERE bill_id = ? AND order_item_id = ?',
             )
-            .get(Number(billIdStr), Number(orderItemIdStr)) as Record<string, unknown> | undefined) ??
-          null
+            .get(Number(billIdStr), Number(orderItemIdStr)) as
+            | Record<string, unknown>
+            | undefined) ?? null
         );
       }
       case 'refunds':
@@ -851,15 +883,20 @@ export class SupabaseSyncService {
 
     const supabaseUrl = (map.supabase_url || '').trim().replace(/\/+$/g, '');
     const storeId = (map.supabase_store_id || '').trim();
-    const syncToken = (map.supabase_sync_token || '').trim();
+    const decryptedToken = decryptSecret(map.supabase_sync_token || '');
+    const syncToken = decryptedToken.value;
     return {
       enabled: map.supabase_sync_enabled === '1',
-      configured: Boolean(supabaseUrl && UUID_RE.test(storeId) && syncToken),
+      configured: Boolean(
+        supabaseUrl && UUID_RE.test(storeId) && syncToken && !decryptedToken.unreadable,
+      ),
       supabaseUrl,
       storeId,
       syncToken,
       lastSyncAt: map.supabase_last_sync_at || '',
-      lastError: map.supabase_last_error || '',
+      lastError: decryptedToken.unreadable
+        ? 'Stored Supabase sync token cannot be decrypted on this machine; re-enter token'
+        : map.supabase_last_error || '',
       initialBackfillDone: map.supabase_initial_backfill_done === '1',
     };
   }
@@ -912,7 +949,10 @@ export class SupabaseSyncService {
 
   private runBackground<T>(operation: Promise<T>, label: string): void {
     const tracked = operation.catch((error) => {
-      if (this.shutdownRequested || (error as { code?: unknown })?.code === 'ERR_SHUTDOWN_ABORTED') {
+      if (
+        this.shutdownRequested ||
+        (error as { code?: unknown })?.code === 'ERR_SHUTDOWN_ABORTED'
+      ) {
         return;
       }
       log.warn(`[SupabaseSync] ${label} failed:`, sanitizeErrorMessage(error));

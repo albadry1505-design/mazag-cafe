@@ -46,6 +46,7 @@ import * as whatsapp from '../services/whatsapp';
 import { nextZNumber } from '../db';
 import { getTenantCurrency } from '../services/refund';
 import { openSessionsBlockingDayClose } from '../services/cash-day-close-guards';
+import { getDayShiftsReport } from '../services/day-shifts-summary';
 import {
   getOpenSession,
   NO_CASH_SESSION_ID,
@@ -289,14 +290,13 @@ function activeOpeningFloatCents(
   const row = db
     .prepare(
       `
-    SELECT amount_cents
+    SELECT COUNT(*) AS cnt, COALESCE(SUM(amount_cents), 0) AS total_cents
     FROM cash_drawer_movements
     WHERE business_date = ? AND movement_type = 'opening_float' AND voided_at IS NULL
-    LIMIT 1
   `,
     )
-    .get(businessDate) as { amount_cents: number } | undefined;
-  return row ? Number(row.amount_cents) : null;
+    .get(businessDate) as { cnt: number; total_cents: number } | undefined;
+  return row && row.cnt > 0 ? Number(row.total_cents) : null;
 }
 
 /**
@@ -498,7 +498,7 @@ export function cashDrawerSalesAndRefunds(
     ), cash_refunds AS (
       SELECT COALESCE(SUM(amount_cents), 0) AS refunds_cents
       FROM refunds
-      WHERE lower(method) = 'cash'
+      WHERE lower(trim(method)) = 'cash'
         AND created_at >= ? AND created_at < ?
     )
     SELECT
@@ -596,17 +596,17 @@ export function sessionExpectedCash(
     cash_sales AS (
       SELECT COALESCE(SUM(pl.amount * ?), 0) AS sales_cents
       FROM payment_lines pl
-      LEFT JOIN payment_methods pm ON pm.id = pl.payment_method_id AND lower(pm.name) = 'cash'
+      LEFT JOIN payment_methods pm ON pm.id = pl.payment_method_id AND lower(trim(pm.name)) = 'cash'
       WHERE (
           pl.line_session = ?
           OR (pl.line_session IS NULL AND pl.line_time >= datetime(?) AND pl.line_time < datetime(?))
         )
-        AND (lower(pl.method) = 'cash' OR pm.id IS NOT NULL)
+        AND (lower(trim(pl.method)) = 'cash' OR pm.id IS NOT NULL)
     ),
     cash_refunds AS (
       SELECT COALESCE(SUM(amount_cents), 0) AS refunds_cents
       FROM refunds
-      WHERE lower(method) = 'cash'
+      WHERE lower(trim(method)) = 'cash'
         AND (
           cash_session_id = ?
           OR (cash_session_id IS NULL AND created_at >= ? AND created_at < ?)
@@ -652,7 +652,11 @@ export function sessionFinancialTotals(
     WITH payment_lines AS (
       SELECT b.id AS bill_id,
         CAST(ROUND(CAST(json_extract(je.value, '$.amount') AS REAL) * ?) AS INTEGER) AS amount_cents,
-        COALESCE(NULLIF(json_extract(je.value, '$.method'), ''), 'unknown') AS method,
+        COALESCE(
+          NULLIF(trim(pm.name), ''),
+          NULLIF(trim(json_extract(je.value, '$.method')), ''),
+          'unknown'
+        ) AS method,
         CAST(json_extract(je.value, '$.cash_session_id') AS INTEGER) AS line_session,
         ${LEGACY_STABLE_PAYMENT_LINE_TIME_SQL} AS line_time
       FROM bills b
@@ -660,6 +664,8 @@ export function sessionFinancialTotals(
         WHEN json_valid(b.payment_details) AND json_type(b.payment_details) = 'array' THEN b.payment_details
         WHEN json_valid(b.payment_details) THEN json_array(b.payment_details)
         ELSE '[]' END) je
+      LEFT JOIN payment_methods pm
+        ON pm.id = CAST(json_extract(je.value, '$.payment_method_id') AS INTEGER)
       WHERE json_type(je.value) = 'object'
     ),
     owned_payments AS (
@@ -673,12 +679,18 @@ export function sessionFinancialTotals(
         OR (cash_session_id IS NULL AND created_at >= ? AND created_at < ?)
     ),
     method_totals AS (
-      SELECT method, COUNT(*) AS count, SUM(amount_cents) AS total_cents
+      SELECT
+        CASE
+          WHEN lower(trim(method)) IN ('cash', 'card', 'wallet') THEN lower(trim(method))
+          ELSE COALESCE(NULLIF(trim(MIN(method)), ''), 'unknown')
+        END AS method,
+        COUNT(*) AS count,
+        SUM(amount_cents) AS total_cents
       FROM (
         SELECT method, amount_cents FROM owned_payments
         UNION ALL
         SELECT method, -amount_cents FROM owned_refunds
-      ) GROUP BY method
+      ) GROUP BY lower(trim(method))
     )
     SELECT
       (SELECT COUNT(DISTINCT bill_id) FROM owned_payments) AS bill_count,
@@ -1631,7 +1643,12 @@ router.post('/', requirePermission('cash.day-close'), (req: Request, res: Respon
     });
     operationCommitted = true;
 
-    res.status(201).json({ zReport: result });
+    const dayShiftsReport = getDayShiftsReport(db, businessDate);
+    res.status(201).json({
+      zReport: result,
+      dayShifts: dayShiftsReport.shifts,
+      dayShiftsSummary: dayShiftsReport.summary,
+    });
 
     const activeClaim = claimedZReport as whatsapp.ClaimedDayCloseZReportAttempt | null;
     const preclaimedMessageId = activeClaim?.messageId;

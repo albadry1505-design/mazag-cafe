@@ -454,7 +454,7 @@ export function useKdsConnection(options: UseKdsConnectionOptions): UseKdsConnec
           restInFlightRequestRef.current = null;
       }
     },
-    [api, disableKdsConnection, ordersPath, stopRestPolling, t],
+    [api, clearStoredSession, disableKdsConnection, ordersPath, stopRestPolling, t],
   );
   // Re-starts polling loop; initial fetch is deferred a tick (setTimeout 0)
   // so state updates do not land in the invoking effect commit.
@@ -749,7 +749,7 @@ export function useKdsConnection(options: UseKdsConnectionOptions): UseKdsConnec
         }
       }, 5000);
     },
-    [t, api, disableKdsConnection, enabled, stopRestPolling],
+    [t, api, clearStoredSession, disableKdsConnection, enabled, stopRestPolling],
   );
   useEffect(() => {
     tryWebSocketRef.current = tryWebSocket;
@@ -1030,7 +1030,7 @@ export function useKdsConnection(options: UseKdsConnectionOptions): UseKdsConnec
       }
       stopRestPolling();
     };
-  }, [api, mePath, tryWebSocket, stopRestPolling, t, enabled]);
+  }, [api, clearStoredSession, mePath, tryWebSocket, stopRestPolling, t, enabled]);
 
   useEffect(() => {
     if (enabled && connectionMode === 'rest' && user) {

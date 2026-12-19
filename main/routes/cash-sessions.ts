@@ -26,6 +26,7 @@ import {
 import { requirePermission } from '../services/authorization';
 import { closedDayExists } from '../services/cash-drawer-movements';
 import { findUnpaidInShiftOrders, sessionBusinessDate } from '../services/cash-day-close-guards';
+import { getDayShiftsReport } from '../services/day-shifts-summary';
 import {
   getOpenSession,
   isPerStaffShiftsEnabled,
@@ -108,12 +109,7 @@ function closeSessionTxn(
   countedCashCents: number,
   closerId: string,
   notes: string | null,
-): {
-  closure_id: number;
-  variance_cents: number;
-  expected_cash_cents: number;
-  counted_cash_cents: number;
-} {
+) {
   const closedAt = now();
   const aggregates = computeSessionAggregates(db, session, closedAt);
   const expectedCashCents = sessionExpectedCash(db, session, closedAt, aggregates.cashMovements);
@@ -178,9 +174,26 @@ function closeSessionTxn(
   ).run(closedAt, closerId, closureId, session.id);
   return {
     closure_id: closureId,
+    z_number: zNumber,
+    business_date: businessDate,
+    opened_at: session.opened_at,
+    closed_at: closedAt,
+    opened_by_name: session.opened_by_name,
+    opening_float_cents: Number(session.opening_float_cents || 0),
     variance_cents: varianceCents,
     expected_cash_cents: expectedCashCents,
     counted_cash_cents: countedCashCents,
+    gross_collected_cents: aggregates.grossCollectedCents,
+    refunded_cents: aggregates.refundedCents,
+    net_collected_cents: aggregates.netCollectedCents,
+    bill_count: aggregates.billCount,
+    refund_count: aggregates.refundCount,
+    pay_in_cents: aggregates.payInCents,
+    pay_out_cents: aggregates.payOutCents,
+    safe_drop_cents: aggregates.safeDropCents,
+    payment_methods: aggregates.paymentMethods,
+    staff_sales: aggregates.staffSales,
+    notes,
   };
 }
 
@@ -202,14 +215,23 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
       // Stale auto-close: an open session older than the threshold with no
       // store activity since is system-closed (zero count, flagged) so a new
       // shift can open. Matches Square's stale-drawer rule.
+      const perStaffShifts = isPerStaffShiftsEnabled(db);
       const thresholdDays = Math.max(
         1,
         parseInt(getSettingValue('stale_session_days') || '7', 10) || 7,
       );
       const cutoff = daysAgoUtc(thresholdDays);
-      const stale = db
-        .prepare(`SELECT * FROM cash_sessions WHERE status = 'open' AND opened_at < ?`)
-        .all(cutoff) as CashSessionRow[];
+      const stale = (
+        perStaffShifts
+          ? db
+              .prepare(
+                `SELECT * FROM cash_sessions WHERE status = 'open' AND opened_at < ? AND opened_by = ?`,
+              )
+              .all(cutoff, openedBy)
+          : db
+              .prepare(`SELECT * FROM cash_sessions WHERE status = 'open' AND opened_at < ?`)
+              .all(cutoff)
+      ) as CashSessionRow[];
       if (stale.length > 0) {
         const activity = db
           .prepare(
@@ -243,7 +265,6 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
           }
         }
       }
-      const perStaffShifts = isPerStaffShiftsEnabled(db);
       if (perStaffShifts) {
         if (getOpenSession(db, openedBy)) {
           throw httpError('You already have an open shift', 409, 'session_already_open');
@@ -256,17 +277,26 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
         tenantTimezone(),
         tenantBusinessDayStartTime(db),
       );
-      if (closedDayExists(db, openBusinessDate))
+      const openManualDay = db
+        .prepare(`SELECT id FROM business_days WHERE status = 'open' ORDER BY id DESC LIMIT 1`)
+        .get() as { id: number } | undefined;
+      if (!openManualDay && closedDayExists(db, openBusinessDate))
         throw httpError('This day is already closed', 409, 'day_already_closed');
       const openedAt = now();
       const insert = db
         .prepare(
           `
-        INSERT INTO cash_sessions (opened_by, opened_by_name, opened_at, opening_float_cents, status)
-        VALUES (?, ?, ?, ?, 'open')
+        INSERT INTO cash_sessions (opened_by, opened_by_name, opened_at, opening_float_cents, status, business_day_id)
+        VALUES (?, ?, ?, ?, 'open', ?)
       `,
         )
-        .run(openedBy, openedByRow?.name ?? openedBy, openedAt, openingFloatCents);
+        .run(
+          openedBy,
+          openedByRow?.name ?? openedBy,
+          openedAt,
+          openingFloatCents,
+          openManualDay?.id ?? null,
+        );
       const sessionId = Number(insert.lastInsertRowid);
       // Keep day close reconciling the same physical drawer: mirror the
       // float as the day's opening_float movement. Session math ignores
@@ -336,6 +366,56 @@ router.post('/open', requirePermission('cash.shifts.open'), (req: Request, res: 
   }
 });
 
+router.get('/day-summary', requirePermission('cash.shifts.view'), (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const role = actorRole(req);
+    const callerId = actorId(req);
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const businessDate =
+      rawDate && /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? rawDate
+        : localDateInTimezone(new Date(), tenantTimezone(), tenantBusinessDayStartTime(db));
+    const dayClosure = db
+      .prepare(
+        `SELECT id, z_number, created_at FROM cash_closures WHERE business_date = ? AND scope = 'day' LIMIT 1`,
+      )
+      .get(businessDate) as { id: number; z_number: number; created_at: string } | undefined;
+    const report = getDayShiftsReport(db, businessDate, {
+      userIdFilter: role === 'owner' || role === 'manager' ? null : callerId,
+    });
+    const asOf = now();
+    const allOpen = listOpenSessions(db);
+    const visibleOpen =
+      role === 'owner' || role === 'manager'
+        ? allOpen
+        : allOpen.filter((s) => s.opened_by === callerId);
+    res.json({
+      business_date: businessDate,
+      day_closed: Boolean(dayClosure),
+      day_closure_id: dayClosure?.id ?? null,
+      day_z_number: dayClosure?.z_number ?? null,
+      day_closed_at: dayClosure?.created_at ?? null,
+      shifts: report.shifts,
+      summary: report.summary,
+      open_sessions: visibleOpen.map((session) => ({
+        ...session,
+        expected_cash_cents: sessionExpectedCash(db, session, asOf),
+      })),
+      one_shift_per_staff: isPerStaffShiftsEnabled(db),
+    });
+  } catch (error: unknown) {
+    res.locals.postHogError = error;
+    const status = errorStatus(error);
+    res.status(status).json({
+      error:
+        status >= 500
+          ? 'Failed to load day shifts summary'
+          : errorMessage(error, 'Failed to load day shifts summary'),
+    });
+  }
+});
+
 router.get('/open', requirePermission('cash.shifts.view'), (req: Request, res: Response) => {
   try {
     const db = getDatabase();
@@ -401,12 +481,28 @@ router.get(
       }
       const asOf = now();
       const unpaid = findUnpaidInShiftOrders(db, session, asOf);
+      const aggregates = computeSessionAggregates(db, session, asOf);
+      const expectedCashCents = sessionExpectedCash(db, session, asOf, aggregates.cashMovements);
       res.json({
         session_id: session.id,
         opened_by_name: session.opened_by_name,
         opened_at: session.opened_at,
         unpaid_in_shift: unpaid,
         would_block_close: false,
+        summary: {
+          opening_float_cents: Number(session.opening_float_cents || 0),
+          expected_cash_cents: expectedCashCents,
+          gross_collected_cents: aggregates.grossCollectedCents,
+          refunded_cents: aggregates.refundedCents,
+          net_collected_cents: aggregates.netCollectedCents,
+          bill_count: aggregates.billCount,
+          refund_count: aggregates.refundCount,
+          pay_in_cents: aggregates.payInCents,
+          pay_out_cents: aggregates.payOutCents,
+          safe_drop_cents: aggregates.safeDropCents,
+          payment_methods: aggregates.paymentMethods,
+          staff_sales: aggregates.staffSales,
+        },
       });
     } catch (error: unknown) {
       res.locals.postHogError = error;

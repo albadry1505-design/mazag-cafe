@@ -17,6 +17,7 @@ import {
 import { parsePhoneE164 } from '../lib/phone';
 import { printLabel } from '../print/print-labels.generated';
 import { getTenantCurrency } from './refund';
+import { computeCustomerWalletBalance, computeCustomerWalletBalancesMap } from './loyalty';
 import {
   WHATSAPP_AUTOMATION_SETTING_KEY,
   WHATSAPP_PLACEHOLDER_KEYS,
@@ -3079,19 +3080,8 @@ export function buildWhatsAppTemplateContext(opts: {
         ? formatDateForTemplate(lastVisitAt, regional, false)
         : '';
 
-      const ledgerRow = db
-        .prepare(`
-          SELECT
-            COALESCE(SUM(CASE WHEN type = 'credit' THEN amount ELSE 0 END), 0) -
-            COALESCE(SUM(CASE WHEN type = 'debit' THEN amount ELSE 0 END), 0) AS balance
-          FROM loyalty_ledger
-          WHERE customer_id = ?
-        `)
-        .get(resolvedCustomerId) as { balance: number } | undefined;
-      const balance = Math.max(
-        0,
-        roundLoyaltyAmount(ledgerRow?.balance, regional.currencyFractionDigits),
-      );
+      const rawBalance = computeCustomerWalletBalance(db, resolvedCustomerId);
+      const balance = Math.max(0, roundLoyaltyAmount(rawBalance, regional.currencyFractionDigits));
       context.points_balance = balance;
       context.points_value = formatCurrencyForTemplate(balance, regional);
     }
@@ -3649,7 +3639,7 @@ export async function runBroadcast(opts: BroadcastSegmentOptions): Promise<{
           .replace(/\..*$/, '')
       : null;
 
-  const filtered = db
+  const rawCandidates = db
     .prepare(`
       WITH bill_stats AS (
         SELECT
@@ -3661,13 +3651,6 @@ export async function runBroadcast(opts: BroadcastSegmentOptions): Promise<{
         WHERE b.payment_status = 'paid'
           AND COALESCE(b.customer_id, o.customer_id) IS NOT NULL
         GROUP BY COALESCE(b.customer_id, o.customer_id)
-      ),
-      loyalty_stats AS (
-        SELECT
-          customer_id,
-          MAX(0, COALESCE(SUM(CASE WHEN type = 'credit' THEN amount ELSE -amount END), 0)) AS points_balance
-        FROM loyalty_ledger
-        GROUP BY customer_id
       )
       SELECT
         c.id,
@@ -3675,26 +3658,20 @@ export async function runBroadcast(opts: BroadcastSegmentOptions): Promise<{
         c.country_code,
         COALESCE(bs.visits_count, 0) AS visits_count,
         bs.last_visit_at,
-        COALESCE(ls.points_balance, 0) AS points_balance
+        0 AS points_balance
       FROM customers c
       LEFT JOIN bill_stats bs ON bs.customer_id = c.id
-      LEFT JOIN loyalty_stats ls ON ls.customer_id = c.id
       WHERE c.is_active = 1
         AND c.phone IS NOT NULL AND c.phone != ''
         AND (? <= 0 OR COALESCE(bs.visits_count, 0) >= ?)
-        AND (? <= 0 OR COALESCE(ls.points_balance, 0) >= ?)
         AND (? IS NULL OR (bs.last_visit_at IS NOT NULL AND bs.last_visit_at <= ?))
       ORDER BY c.created_at DESC
-      LIMIT ?
+      ${minPoints <= 0 ? 'LIMIT ?' : ''}
     `)
     .all(
-      minVisits,
-      minVisits,
-      minPoints,
-      minPoints,
-      inactiveCutoff,
-      inactiveCutoff,
-      maxLimit,
+      ...(minPoints <= 0
+        ? [minVisits, minVisits, inactiveCutoff, inactiveCutoff, maxLimit]
+        : [minVisits, minVisits, inactiveCutoff, inactiveCutoff]),
     ) as Array<{
     id: string;
     phone: string;
@@ -3703,6 +3680,18 @@ export async function runBroadcast(opts: BroadcastSegmentOptions): Promise<{
     last_visit_at: string | null;
     points_balance: number;
   }>;
+
+  const balanceMap = computeCustomerWalletBalancesMap(
+    db,
+    rawCandidates.map((c) => c.id),
+  );
+  const filtered = rawCandidates
+    .map((c) => ({
+      ...c,
+      points_balance: balanceMap.get(String(c.id)) ?? 0,
+    }))
+    .filter((c) => minPoints <= 0 || c.points_balance >= minPoints)
+    .slice(0, maxLimit);
 
   const tenantCountry = getSettingValue('country') || '';
 

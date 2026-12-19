@@ -52,7 +52,7 @@ import {
   getServerAppPort as getActiveServerAppPort,
   setServerAppPort,
 } from './server-app-state';
-import { API_JSON_BODY_LIMIT } from './http-limits';
+import { DEFAULT_API_JSON_BODY_LIMIT } from './http-limits';
 import { buildCspHeader } from './csp';
 import { readPosSortSettings } from './lib/pos-sort';
 import { resolveContainedPath } from './lib/path-containment';
@@ -223,11 +223,11 @@ export function startServerApp(): Promise<void> {
       res.setHeader('Content-Security-Policy', buildCspHeader(req));
       next();
     });
-    app.use(express.json({ limit: API_JSON_BODY_LIMIT }));
+    app.use(express.json({ limit: DEFAULT_API_JSON_BODY_LIMIT }));
     app.use((error: any, _req: Request, res: Response, next: NextFunction) => {
       if (error?.type === 'entity.too.large') {
         res.status(413).json({
-          error: `Request body is too large. JSON imports are limited to ${API_JSON_BODY_LIMIT}; use Backup/Restore for full database migration.`,
+          error: `Request body is too large. JSON requests are limited to ${DEFAULT_API_JSON_BODY_LIMIT}.`,
         });
         return;
       }
@@ -280,6 +280,8 @@ export function startServerApp(): Promise<void> {
         currency_position: snapshot.currencyPosition,
         currency_fraction_digits: snapshot.currencyFractionDigits,
         kds_enabled: settings.kds_enabled !== 'false',
+        bill_printing_enabled: settings.server_app_bill_printing_enabled === 'true',
+        split_checks_enabled: settings.split_checks_enabled === 'true',
         ...readPosSortSettings(settings),
       });
     });
@@ -587,14 +589,130 @@ export function startServerApp(): Promise<void> {
           `/tables/${encodeURIComponent(String(req.params.id))}/move-order`,
         ),
     );
+    app.patch('/api/tables/:id/status', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/tables/${encodeURIComponent(String(req.params.id))}/status`),
+    );
     app.get('/api/orders', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
       forwardToMainApi(req, res, '/orders'),
+    );
+    app.get('/api/orders/:id', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/orders/${encodeURIComponent(String(req.params.id))}`),
     );
     app.post('/api/orders', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
       forwardToMainApi(req, res, '/orders'),
     );
     app.post('/api/orders/:id/items', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
       forwardToMainApi(req, res, `/orders/${encodeURIComponent(String(req.params.id))}/items`),
+    );
+    app.patch('/api/orders/:id/status', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/orders/${encodeURIComponent(String(req.params.id))}/status`),
+    );
+    app.patch(
+      '/api/orders/:id/items/:itemId/serve',
+      serverAppApiRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/orders/${encodeURIComponent(String(req.params.id))}/items/${encodeURIComponent(String(req.params.itemId))}/serve`,
+        ),
+    );
+    app.patch(
+      '/api/orders/:orderId/items/:itemId/cancel',
+      serverAppApiRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/orders/${encodeURIComponent(String(req.params.orderId))}/items/${encodeURIComponent(String(req.params.itemId))}/cancel`,
+        ),
+    );
+    app.patch(
+      '/api/orders/:orderId/items/:itemId/edit',
+      serverAppApiRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/orders/${encodeURIComponent(String(req.params.orderId))}/items/${encodeURIComponent(String(req.params.itemId))}/edit`,
+        ),
+    );
+    app.patch('/api/orders/:id/customer', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/orders/${encodeURIComponent(String(req.params.id))}/customer`),
+    );
+    app.patch(
+      '/api/orders/:id/convert-to-takeaway',
+      serverAppApiRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/orders/${encodeURIComponent(String(req.params.id))}/convert-to-takeaway`,
+        ),
+    );
+    app.get('/api/held-orders', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, '/held-orders'),
+    );
+    app.post('/api/held-orders', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, '/held-orders'),
+    );
+    app.delete(
+      '/api/held-orders/:tableId',
+      serverAppApiRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/held-orders/${encodeURIComponent(String(req.params.tableId))}`,
+        ),
+    );
+    app.get('/api/payment-methods', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, '/payment-methods'),
+    );
+    const billingForwardRateLimit = expressRateLimit({
+      windowMs: 60 * 1000,
+      limit: 120,
+      standardHeaders: true,
+      legacyHeaders: false,
+    });
+    app.get(
+      '/api/bills/order/:orderId',
+      billingForwardRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/bills/order/${encodeURIComponent(String(req.params.orderId))}`,
+        ),
+    );
+    app.get('/api/bills/:id', billingForwardRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/bills/${encodeURIComponent(String(req.params.id))}`),
+    );
+    app.post('/api/bills/generate', billingForwardRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, '/bills/generate'),
+    );
+    app.post(
+      '/api/bills/:id/split-check',
+      billingForwardRateLimit,
+      requireServerAppAuth,
+      (req, res) =>
+        forwardToMainApi(
+          req,
+          res,
+          `/bills/${encodeURIComponent(String(req.params.id))}/split-check`,
+        ),
+    );
+    app.post('/api/bills/:id/payment', billingForwardRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/bills/${encodeURIComponent(String(req.params.id))}/payment`),
+    );
+    app.post('/api/bills/:id/payments', billingForwardRateLimit, requireServerAppAuth, (req, res) =>
+      forwardToMainApi(req, res, `/bills/${encodeURIComponent(String(req.params.id))}/payments`),
     );
     app.get('/api/customers-search', serverAppApiRateLimit, requireServerAppAuth, (req, res) =>
       forwardToMainApi(req, res, '/customers-search'),

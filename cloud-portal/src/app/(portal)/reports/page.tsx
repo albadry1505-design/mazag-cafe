@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { fetchAllRows } from '@/lib/supabase/paginate';
 import { usePortal } from '@/components/PortalContext';
 import { useLang } from '@/lib/i18n';
 import {
@@ -40,6 +41,7 @@ export default function ReportsPage() {
   const [loading, setLoading] = useState(true);
 
   const [bills, setBills] = useState<BillRow[]>([]);
+  const [extraRefundBills, setExtraRefundBills] = useState<BillRow[]>([]);
   const [refunds, setRefunds] = useState<RefundRow[]>([]);
   const [customers, setCustomers] = useState<CustomerRow[]>([]);
   const [staff, setStaff] = useState<StaffRow[]>([]);
@@ -55,28 +57,72 @@ export default function ReportsPage() {
     );
 
     const [billsRes, refundsRes, customersRes, staffRes] = await Promise.all([
-      supabase
-        .from('pos_bills')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('paid_at', startIso)
-        .lt('paid_at', endIso)
-        .order('paid_at', { ascending: false }),
-      supabase
-        .from('pos_refunds')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('created_at', startIso)
-        .lt('created_at', endIso)
-        .order('created_at', { ascending: false }),
-      supabase.from('pos_customers').select('*').eq('store_id', storeId),
-      supabase.from('pos_staff').select('*').eq('store_id', storeId),
+      fetchAllRows<BillRow>((from, to) =>
+        supabase
+          .from('pos_bills')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('paid_at', startIso)
+          .lt('paid_at', endIso)
+          .order('paid_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      ),
+      fetchAllRows<RefundRow>((from, to) =>
+        supabase
+          .from('pos_refunds')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('created_at', startIso)
+          .lt('created_at', endIso)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      ),
+      fetchAllRows<CustomerRow>((from, to) =>
+        supabase
+          .from('pos_customers')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<StaffRow>((from, to) =>
+        supabase
+          .from('pos_staff')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
-    setBills((billsRes.data ?? []) as BillRow[]);
-    setRefunds((refundsRes.data ?? []) as RefundRow[]);
-    setCustomers((customersRes.data ?? []) as CustomerRow[]);
-    setStaff((staffRes.data ?? []) as StaffRow[]);
+    const billRows = billsRes.data;
+    const refundRows = refundsRes.data;
+    const billIdSet = new Set(billRows.map((b) => b.id));
+    const missingBillIds = Array.from(
+      new Set(refundRows.map((r) => r.bill_id).filter((id) => !billIdSet.has(id))),
+    );
+    const fetchedExtraBills: BillRow[] = [];
+    for (let i = 0; i < missingBillIds.length; i += 200) {
+      const chunk = missingBillIds.slice(i, i + 200);
+      const { data } = await fetchAllRows<BillRow>((from, to) =>
+        supabase
+          .from('pos_bills')
+          .select('*')
+          .eq('store_id', storeId)
+          .in('id', chunk)
+          .order('id', { ascending: true })
+          .range(from, to),
+      );
+      fetchedExtraBills.push(...data);
+    }
+
+    setBills(billRows);
+    setExtraRefundBills(fetchedExtraBills);
+    setRefunds(refundRows);
+    setCustomers(customersRes.data);
+    setStaff(staffRes.data);
     setLoading(false);
   }, [activeStore, fromDate, toDate, tz, dayStart, supabase]);
 
@@ -87,7 +133,10 @@ export default function ReportsPage() {
 
   const customerMap = useMemo(() => new Map(customers.map((c) => [c.id, c])), [customers]);
   const staffMap = useMemo(() => new Map(staff.map((s) => [s.id, s.name])), [staff]);
-  const billById = useMemo(() => new Map(bills.map((b) => [b.id, b])), [bills]);
+  const billById = useMemo(
+    () => new Map([...extraRefundBills, ...bills].map((b) => [b.id, b])),
+    [bills, extraRefundBills],
+  );
 
   const dailyRows = useMemo(() => {
     const map = new Map<
@@ -146,13 +195,14 @@ export default function ReportsPage() {
 
   const taxRows = useMemo(() => {
     const map = new Map<string, { title: string; rate: number | null; taxAmount: number }>();
-    for (const b of bills) {
+    const addBillTax = (b: BillRow, scale: number) => {
+      if (scale === 0) return;
       const breakdown = Array.isArray(b.tax_breakdown)
         ? (b.tax_breakdown as Array<{ title?: string; name?: string; rate?: number; amount?: number }>)
         : [];
       if (breakdown.length === 0 && Number(b.tax_amount || 0) > 0) {
         const cur = map.get('Tax') ?? { title: ar ? 'ضريبة مجمعة' : 'Total Tax', rate: null, taxAmount: 0 };
-        cur.taxAmount += Number(b.tax_amount || 0);
+        cur.taxAmount += Number(b.tax_amount || 0) * scale;
         map.set('Tax', cur);
       } else {
         for (const comp of breakdown) {
@@ -160,13 +210,34 @@ export default function ReportsPage() {
           const rate = comp.rate !== undefined && comp.rate !== null ? Number(comp.rate) : null;
           const key = `${title}__${rate ?? ''}`;
           const cur = map.get(key) ?? { title, rate, taxAmount: 0 };
-          cur.taxAmount += Number(comp.amount || 0);
+          cur.taxAmount += Number(comp.amount || 0) * scale;
           map.set(key, cur);
         }
       }
+    };
+
+    for (const b of bills) {
+      addBillTax(b, 1);
     }
-    return Array.from(map.values()).sort((a, b) => b.taxAmount - a.taxAmount);
-  }, [bills, ar]);
+
+    const refundedRatioUsedByBill = new Map<number, number>();
+    for (const r of refunds) {
+      const b = billById.get(r.bill_id);
+      const paidAmt = Number(b?.paid_amount || 0);
+      if (!b || paidAmt <= 0) continue;
+      const refundAmt = Number(r.amount_cents || 0) / minorFactor;
+      const used = refundedRatioUsedByBill.get(b.id) ?? 0;
+      const share = Math.max(0, Math.min(1 - used, refundAmt / paidAmt));
+      if (share > 0) {
+        refundedRatioUsedByBill.set(b.id, used + share);
+        addBillTax(b, -share);
+      }
+    }
+
+    return Array.from(map.values())
+      .map((row) => ({ ...row, taxAmount: Math.max(0, row.taxAmount) }))
+      .sort((a, b) => b.taxAmount - a.taxAmount);
+  }, [bills, refunds, billById, minorFactor, ar]);
 
   const customerSalesRows = useMemo(() => {
     const map = new Map<

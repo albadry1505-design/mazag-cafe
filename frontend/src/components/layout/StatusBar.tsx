@@ -5,6 +5,7 @@ import {
   User,
   PrinterCheck,
   PrinterX,
+  CheckCircle2,
   Lock,
   LockOpen,
   Clock,
@@ -65,6 +66,8 @@ export default function StatusBar({ showUpdateBadge = true }: { showUpdateBadge?
 
   const [status, setStatus] = useState<StatusInfo | null>(null);
   const [session, setSession] = useState<CashSession | null | undefined>(undefined);
+  const [openDayNumber, setOpenDayNumber] = useState<number | null>(null);
+  const [todayDayClosed, setTodayDayClosed] = useState<boolean>(false);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isTestingPrint, setIsTestingPrint] = useState(false);
   const [isKickingDrawer, setIsKickingDrawer] = useState(false);
@@ -102,10 +105,19 @@ export default function StatusBar({ showUpdateBadge = true }: { showUpdateBadge?
     let latestRequest = 0;
     const queryShift = () => {
       const request = ++latestRequest;
-      api
-        .get('/cash-sessions/current')
-        .then((res) => {
-          if (!cancelled && request === latestRequest) setSession(res.data ?? null);
+      Promise.all([
+        api.get('/cash-sessions/current'),
+        api.get('/business-days/current').catch(() => null),
+      ])
+        .then(([res, dayRes]) => {
+          if (!cancelled && request === latestRequest) {
+            setSession(res.data ?? null);
+            if (dayRes?.data) {
+              const openDay = dayRes.data.day;
+              setOpenDayNumber(openDay?.day_number ?? null);
+              setTodayDayClosed(!openDay && Boolean(dayRes.data.latest_closed_day));
+            }
+          }
         })
         .catch(() => {
           if (!cancelled && request === latestRequest) setSession(undefined);
@@ -118,10 +130,14 @@ export default function StatusBar({ showUpdateBadge = true }: { showUpdateBadge?
       queryShift();
     };
     window.addEventListener('flo-shift-changed', handleShiftChange);
+    window.addEventListener('flo-day-closed', handleShiftChange);
+    window.addEventListener('flo-day-opened', handleShiftChange);
     return () => {
       cancelled = true;
       clearInterval(interval);
       window.removeEventListener('flo-shift-changed', handleShiftChange);
+      window.removeEventListener('flo-day-closed', handleShiftChange);
+      window.removeEventListener('flo-day-opened', handleShiftChange);
     };
   }, [user?.id]);
 
@@ -532,26 +548,42 @@ export default function StatusBar({ showUpdateBadge = true }: { showUpdateBadge?
 
           <div className="h-3 w-px bg-border/70" aria-hidden="true" />
 
-          {/* Active Shift State Badge */}
+          {/* Active Shift / Day State Badge */}
           <div
             data-testid="status-bar-shift"
             className="flex items-center gap-1.5 px-1.5 py-0.5"
             title={
-              !isShiftKnown
-                ? tNav('serverUnknown')
-                : isShiftOpen
-                  ? tDashboard('shiftOpened')
-                  : tDashboard('openShift')
+              todayDayClosed
+                ? tDashboard('dayClosedBadge')
+                : !isShiftKnown
+                  ? tNav('serverUnknown')
+                  : isShiftOpen
+                    ? tDashboard('shiftOpened')
+                    : tDashboard('openShift')
             }
           >
-            {!isShiftKnown ? (
+            {todayDayClosed ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:ring-emerald-800">
+                <CheckCircle2 size={10} />
+                <span>{tDashboard('businessDayClosedBadge')}</span>
+              </span>
+            ) : !isShiftKnown ? (
               <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/70">
                 {tNav('serverUnknown')}
               </span>
             ) : isShiftOpen ? (
               <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-200/80 dark:bg-emerald-950/40 dark:text-emerald-300 dark:ring-emerald-800">
                 <Lock size={10} />
-                <span>{tDashboard('shiftOpened')}</span>
+                <span>
+                  {openDayNumber
+                    ? `${tDashboard('businessDayNumberLabel', { number: openDayNumber })} · ${tDashboard('shiftOpened')}`
+                    : tDashboard('shiftOpened')}
+                </span>
+              </span>
+            ) : openDayNumber ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-brand/10 px-2 py-0.5 text-[10px] font-medium text-brand ring-1 ring-inset ring-brand/30">
+                <LockOpen size={10} />
+                <span>{tDashboard('businessDayOpenBadge', { number: openDayNumber })}</span>
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground ring-1 ring-inset ring-border/70">

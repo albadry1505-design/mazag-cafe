@@ -27,6 +27,25 @@ export interface CashCloseTaxComponentExportRow {
   amount: number;
 }
 
+export interface CashCloseShiftDetailExportRow {
+  shiftNumber: number;
+  id: number;
+  status: string;
+  openedByName: string;
+  closedByName: string | null;
+  openedAt: string;
+  closedAt: string | null;
+  zNumber: number | null;
+  billCount: number;
+  grossSales: number;
+  refunds: number;
+  netCollections: number;
+  openingFloat: number;
+  expectedCash: number;
+  countedCash: number | null;
+  variance: number | null;
+}
+
 interface CashCloseExportBase {
   businessDate: string;
   periodStart: string;
@@ -43,6 +62,7 @@ interface CashCloseExportBase {
   paymentMethods: CashClosePaymentExportRow[];
   staffSales: CashCloseStaffExportRow[];
   taxComponents?: CashCloseTaxComponentExportRow[];
+  shifts?: CashCloseShiftDetailExportRow[];
 }
 
 export interface CashCloseShiftExportMeta {
@@ -206,6 +226,20 @@ function serializeCsv(metrics: ReportMetric[], report: CashCloseExportBase): str
   for (const staff of report.staffSales) {
     lines.push(toCsvRow(['staff', '', staff.name, staff.role, staff.orderCount, staff.revenue]));
   }
+  if (Array.isArray(report.shifts) && report.shifts.length > 0) {
+    for (const shift of report.shifts) {
+      lines.push(
+        toCsvRow([
+          'shift',
+          `Shift #${shift.shiftNumber} (ID ${shift.id})`,
+          shift.openedByName,
+          shift.status,
+          shift.billCount,
+          shift.netCollections,
+        ]),
+      );
+    }
+  }
   return `${lines.join('\n')}\n`;
 }
 
@@ -243,6 +277,31 @@ async function serializeXlsx(
   staff.getRow(1).font = { bold: true };
   staff.views = [{ state: 'frozen', ySplit: 1 }];
   for (const row of report.staffSales) staff.addRow(row);
+
+  if (Array.isArray(report.shifts) && report.shifts.length > 0) {
+    const shiftsSheet = workbook.addWorksheet('Shifts');
+    shiftsSheet.columns = [
+      { header: 'Shift #', key: 'shiftNumber', width: 10 },
+      { header: 'Session ID', key: 'id', width: 12 },
+      { header: 'Status', key: 'status', width: 12 },
+      { header: 'Opened By', key: 'openedByName', width: 22 },
+      { header: 'Closed By', key: 'closedByName', width: 22 },
+      { header: 'Opened At', key: 'openedAt', width: 20 },
+      { header: 'Closed At', key: 'closedAt', width: 20 },
+      { header: 'Z #', key: 'zNumber', width: 10 },
+      { header: 'Bills', key: 'billCount', width: 10 },
+      { header: 'Gross Sales', key: 'grossSales', width: 16 },
+      { header: 'Refunds', key: 'refunds', width: 14 },
+      { header: 'Net Collections', key: 'netCollections', width: 16 },
+      { header: 'Opening Float', key: 'openingFloat', width: 16 },
+      { header: 'Expected Cash', key: 'expectedCash', width: 16 },
+      { header: 'Counted Cash', key: 'countedCash', width: 16 },
+      { header: 'Variance', key: 'variance', width: 14 },
+    ];
+    shiftsSheet.getRow(1).font = { bold: true };
+    shiftsSheet.views = [{ state: 'frozen', ySplit: 1 }];
+    for (const shift of report.shifts) shiftsSheet.addRow(shift);
+  }
 
   return Buffer.from(await workbook.xlsx.writeBuffer());
 }
@@ -348,6 +407,44 @@ function serializeHtml(
           )
           .join('\n')
       : `<tr class="empty-row"><td colspan="4">No staff sales recorded</td></tr>`;
+
+  const shiftsList = Array.isArray(report.shifts) ? report.shifts : [];
+  const shiftsSectionHtml =
+    shiftsList.length > 0
+      ? `<section class="report-section" data-section="shifts">
+      <h2>Shifts Breakdown (${formatCountWithExact(shiftsList.length, resolved)})</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Shift</th>
+            <th>Staff</th>
+            <th>Period</th>
+            <th class="num">Bills</th>
+            <th class="num">Net Sales</th>
+            <th class="num">Expected Cash</th>
+            <th class="num">Counted Cash</th>
+            <th class="num">Variance</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${shiftsList
+            .map(
+              (shift) => `<tr data-section="shift" data-shift-id="${escapeHtml(String(shift.id))}">
+            <td>#${escapeHtml(String(shift.shiftNumber))}${shift.zNumber ? ` (Z#${escapeHtml(String(shift.zNumber))})` : ''}</td>
+            <td><span dir="auto" class="bidi-text">${escapeHtml(shift.openedByName)}</span>${shift.closedByName && shift.closedByName !== shift.openedByName ? ` / <span dir="auto" class="bidi-text">${escapeHtml(shift.closedByName)}</span>` : ''}</td>
+            <td>${escapeHtml(shift.openedAt)}${shift.closedAt ? ` → ${escapeHtml(shift.closedAt)}` : ' (Open)'}</td>
+            <td class="num">${formatCountWithExact(shift.billCount, resolved)}</td>
+            <td class="num">${formatMoneyWithExact(shift.netCollections, resolved)}</td>
+            <td class="num">${formatMoneyWithExact(shift.expectedCash, resolved)}</td>
+            <td class="num">${shift.countedCash !== null ? formatMoneyWithExact(shift.countedCash, resolved) : '—'}</td>
+            <td class="num">${shift.variance !== null ? formatMoneyWithExact(shift.variance, resolved) : '—'}</td>
+          </tr>`,
+            )
+            .join('\n')}
+        </tbody>
+      </table>
+    </section>`
+      : '';
 
   return `<!doctype html>
 <html lang="${escapeHtml(resolved.locale)}">
@@ -494,6 +591,8 @@ function serializeHtml(
   </section>
 
   ${taxSectionHtml}
+
+  ${shiftsSectionHtml}
 
   <section class="report-section" data-section="staff">
     <h2>Staff Sales</h2>

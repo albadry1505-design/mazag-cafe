@@ -166,6 +166,10 @@ const SENSITIVE_SETTING_KEYS = new Set([
   'cloud_device_secret',
   'cloud_deletion_status_token',
   'cloud_last_error',
+  'supabase_url',
+  'supabase_store_id',
+  'supabase_sync_token',
+  'supabase_last_error',
   'posthog_project_token',
   'posthog_host',
   'telegram_bot_token',
@@ -233,7 +237,14 @@ export function isOrdersLayout(value: unknown): value is 'split' | 'cards' {
 
 function maskSetting(key: string, value: string): string {
   if (key === 'cloud_last_error') return value ? 'Cloud service request failed' : '';
-  if (key === 'mobile_pairing_code' || key === 'telegram_bot_token') return value ? '****' : '';
+  if (key === 'supabase_last_error') return value ? 'Supabase sync request failed' : '';
+  if (
+    key === 'mobile_pairing_code' ||
+    key === 'telegram_bot_token' ||
+    key === 'supabase_sync_token'
+  ) {
+    return value ? '****' : '';
+  }
   if (!SENSITIVE_SETTING_KEYS.has(key)) return value;
   return value ? `****${value.slice(-4)}` : '';
 }
@@ -2423,6 +2434,9 @@ router.put(
         return res.status(400).json({ error: 'Value is required' });
       }
       // Upgrades legacy string values to canonical structured JSON on save.
+      if (req.params.key === 'timezone' && !isValidTimeZone(value)) {
+        return res.status(400).json({ error: 'Invalid timezone' });
+      }
       if (req.params.key === 'bill_template' && !isAvailableBillTemplate(value)) {
         return res.status(400).json({ error: 'Unsupported bill template' });
       }

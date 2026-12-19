@@ -102,18 +102,21 @@ const api = axios.create({
   },
 });
 
+function readAuthorizationHeader(headers: unknown): string {
+  if (!headers || typeof headers !== 'object') return '';
+  const record = headers as Record<string, unknown> & { get?: (name: string) => unknown };
+  const raw =
+    ('Authorization' in record && record.Authorization) ||
+    ('authorization' in record && record.authorization) ||
+    (typeof record.get === 'function' ? record.get('Authorization') : null);
+  return typeof raw === 'string' ? raw : '';
+}
+
 // Attach JWT token to every request
 api.interceptors.request.use((config) => {
   if (typeof window !== 'undefined') {
     const token = localStorage.getItem('token');
-    const headers = config.headers;
-    const existingAuth =
-      headers &&
-      (('Authorization' in headers && headers.Authorization) ||
-        ('authorization' in headers && headers.authorization) ||
-        (typeof (headers as { get?: (name: string) => unknown }).get === 'function'
-          ? (headers as { get: (name: string) => unknown }).get('Authorization')
-          : null));
+    const existingAuth = readAuthorizationHeader(config.headers);
     if (token && !existingAuth) {
       config.headers.Authorization = `Bearer ${token}`;
     }
@@ -126,17 +129,21 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (error.response?.status === 401 && typeof window !== 'undefined') {
-      const authHeader = String(error.config?.headers?.Authorization || '');
-      const requestToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
+      const authHeader = readAuthorizationHeader(error.config?.headers);
+      const requestToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
       const currentToken = localStorage.getItem('token') || '';
-      // Ignore stale 401 responses from a prior user session after a quick switch.
-      if (requestToken && currentToken && requestToken !== currentToken) {
+      const isKdsPath = window.location.pathname.startsWith('/kds');
+
+      // Do not clear active credentials on KDS routes, explicit skipAuthRedirect probes,
+      // unauthenticated requests (no Bearer token), or stale tokens after a session switch.
+      if (isKdsPath || error.config?.skipAuthRedirect) {
         return Promise.reject(error);
       }
-      // KDS routes render inline login; avoid redirecting away to /auth/login.
-      const isKdsPath = window.location.pathname.startsWith('/kds');
+      if (!requestToken || (currentToken && requestToken !== currentToken)) {
+        return Promise.reject(error);
+      }
+
       localStorage.removeItem('token');
-      if (isKdsPath || error.config?.skipAuthRedirect) return Promise.reject(error);
       // Don't redirect when already on the login page — let the login handler show the error
       if (!window.location.pathname.includes('/auth/login') && !authRedirectInProgress) {
         authRedirectInProgress = true;

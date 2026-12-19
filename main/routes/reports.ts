@@ -28,7 +28,9 @@ import { getCurrencyMinorUnitFactor, resolveRegionalSnapshot } from '../countrie
 import {
   openSessionsBlockingDayClose,
   sessionBusinessDate,
+  shiftUnpaidBillsInWindow,
 } from '../services/cash-day-close-guards';
+import { getDayShiftsReport } from '../services/day-shifts-summary';
 import type { CashSessionRow } from '../services/shift-session-gate';
 import type { AuthedRequest } from './cash-sessions';
 import {
@@ -786,7 +788,8 @@ function computeSettledProfitabilitySummary(
       JOIN order_items oi ON oi.order_id = o.id
       LEFT JOIN bill_items bi ON bi.bill_id = b.id AND bi.order_item_id = oi.id
       WHERE b.paid_at >= ? AND b.paid_at < ?
-        AND (oi.status IS NULL OR oi.status NOT IN ('cancelled', 'voided', 'void_adjustment'))
+        AND o.status != 'cancelled'
+        AND (oi.status IS NULL OR oi.status NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded'))
         AND (b.split_group_id IS NULL OR b.split_group_id = '' OR bi.bill_id IS NOT NULL)
     `,
     )
@@ -1177,7 +1180,7 @@ router.get('/insights', requirePermission('reports.view'), (req: Request, res: R
         JOIN orders o ON o.id = oi.order_id
         JOIN products p ON p.id = oi.product_id
         LEFT JOIN categories c ON c.id = p.category_id
-        WHERE o.created_at >= ? AND o.created_at < ? AND oi.status != 'cancelled'
+        WHERE o.created_at >= ? AND o.created_at < ? AND o.status != 'cancelled' AND COALESCE(oi.status, 'active') NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')
         GROUP BY c.id
         ORDER BY revenue DESC
         LIMIT 5
@@ -1192,7 +1195,7 @@ router.get('/insights', requirePermission('reports.view'), (req: Request, res: R
         JOIN orders o ON o.id = oi.order_id
         JOIN products p ON p.id = oi.product_id
         LEFT JOIN categories c ON c.id = p.category_id
-        WHERE o.created_at >= ? AND oi.status != 'cancelled'
+        WHERE o.created_at >= ? AND o.status != 'cancelled' AND COALESCE(oi.status, 'active') NOT IN ('cancelled', 'voided', 'void_adjustment', 'refunded')
         GROUP BY c.id
         ORDER BY revenue DESC
         LIMIT 5
@@ -1449,6 +1452,8 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
       opened_by_name: s.opened_by_name,
       opened_at: s.opened_at,
     }));
+    const dayShiftsReport = getDayShiftsReport(db, date);
+    const unpaidOrders = shiftUnpaidBillsInWindow(db, periodStart, periodEnd);
 
     res.json({
       xReport: {
@@ -1502,6 +1507,9 @@ router.get('/x-report', requirePermission('reports.view'), (req: Request, res: R
               opened_at: blockingSession.opened_at,
             }
           : null,
+        dayShifts: dayShiftsReport.shifts,
+        dayShiftsSummary: dayShiftsReport.summary,
+        unpaidOrders,
       },
     });
   } catch (error: any) {
@@ -1535,6 +1543,7 @@ router.get('/z-report', requirePermission('reports.view'), (req: Request, res: R
     const userRow = db.prepare(`SELECT name FROM users WHERE id = ?`).get(row.closed_by) as
       | { name: string }
       | undefined;
+    const dayShiftsReport = getDayShiftsReport(db, date);
     res.json({
       zReport: {
         id: row.id,
@@ -1564,6 +1573,8 @@ router.get('/z-report', requirePermission('reports.view'), (req: Request, res: R
         notes: row.notes,
         created_at: row.created_at,
       },
+      dayShifts: dayShiftsReport.shifts,
+      dayShiftsSummary: dayShiftsReport.summary,
     });
   } catch (error: any) {
     res.locals.postHogError = error;
@@ -1673,6 +1684,7 @@ router.get(
         const date = reportDate(req.query.date, reportToday());
         const [periodStart, periodEnd] = reportDayBounds(date);
         const aggregates = computeDayAggregates(db, date);
+        const dayShiftsReport = getDayShiftsReport(db, date);
         report = {
           businessDate: date,
           periodStart,
@@ -1701,6 +1713,25 @@ router.get(
             title: comp.title,
             rate: comp.rate,
             amount: comp.amount,
+          })),
+          shifts: dayShiftsReport.shifts.map((shift) => ({
+            shiftNumber: shift.shift_number,
+            id: shift.id,
+            status: shift.status,
+            openedByName: shift.opened_by_name,
+            closedByName: shift.closed_by_name,
+            openedAt: shift.opened_at,
+            closedAt: shift.closed_at,
+            zNumber: shift.z_number,
+            billCount: shift.bill_count,
+            grossSales: shift.gross_collected_cents / minorFactor,
+            refunds: shift.refunded_cents / minorFactor,
+            netCollections: shift.net_collected_cents / minorFactor,
+            openingFloat: shift.opening_float_cents / minorFactor,
+            expectedCash: shift.expected_cash_cents / minorFactor,
+            countedCash:
+              shift.counted_cash_cents !== null ? shift.counted_cash_cents / minorFactor : null,
+            variance: shift.variance_cents !== null ? shift.variance_cents / minorFactor : null,
           })),
         };
         filename = `x-report-${date}.${format}`;
@@ -1755,6 +1786,7 @@ router.get(
       const userRow = db.prepare('SELECT name FROM users WHERE id = ?').get(row.closed_by) as
         | { name: string }
         | undefined;
+      const dayShiftsReport = getDayShiftsReport(db, date);
       const report: ZReportExport = {
         businessDate: row.business_date,
         periodStart: row.period_start,
@@ -1786,6 +1818,25 @@ router.get(
             amount: Number(comp.amount ?? 0),
           }),
         ),
+        shifts: dayShiftsReport.shifts.map((shift) => ({
+          shiftNumber: shift.shift_number,
+          id: shift.id,
+          status: shift.status,
+          openedByName: shift.opened_by_name,
+          closedByName: shift.closed_by_name,
+          openedAt: shift.opened_at,
+          closedAt: shift.closed_at,
+          zNumber: shift.z_number,
+          billCount: shift.bill_count,
+          grossSales: shift.gross_collected_cents / minorFactor,
+          refunds: shift.refunded_cents / minorFactor,
+          netCollections: shift.net_collected_cents / minorFactor,
+          openingFloat: shift.opening_float_cents / minorFactor,
+          expectedCash: shift.expected_cash_cents / minorFactor,
+          countedCash:
+            shift.counted_cash_cents !== null ? shift.counted_cash_cents / minorFactor : null,
+          variance: shift.variance_cents !== null ? shift.variance_cents / minorFactor : null,
+        })),
         zNumber: row.z_number,
         closedAt: row.created_at,
         closedBy: userRow?.name ?? row.closed_by,

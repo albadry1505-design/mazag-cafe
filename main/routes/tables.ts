@@ -11,6 +11,7 @@ import { randomUUID } from 'crypto';
 import { hasPermission, requirePermission } from '../services/authorization';
 import { notifyKdsUpdate } from '../services/kds';
 import { cloudSync } from '../services/cloud-sync';
+import { hasTableActiveOrHeldOrder, syncTableStatusFromOrders } from '../services/tables';
 import { sortTablesNaturally, type SortableTableLike } from '../../shared/table-sort';
 
 const router = Router();
@@ -340,23 +341,21 @@ router.post('/', requirePermission('tables.manage'), (req: Request, res: Respons
     }
 
     const tableId = `tbl-${randomUUID().slice(0, 8)}`;
-    const result = db
-      .prepare(`
+    db.prepare(`
       INSERT INTO tables (id, number, capacity, floor, section, position_x, position_y, kitchen_station_id, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `)
-      .run(
-        tableId,
-        tableNumber,
-        normalizedCapacity,
-        normalizedFloor,
-        normalizedSection,
-        normalizedX,
-        normalizedY,
-        kitchen_station_id || null,
-        now(),
-        now(),
-      );
+    `).run(
+      tableId,
+      tableNumber,
+      normalizedCapacity,
+      normalizedFloor,
+      normalizedSection,
+      normalizedX,
+      normalizedY,
+      kitchen_station_id || null,
+      now(),
+      now(),
+    );
 
     const table = db.prepare('SELECT * FROM tables WHERE id = ?').get(tableId);
     res.status(201).json({ table });
@@ -673,10 +672,7 @@ router.post(
           nowStr,
           order.id,
         );
-        db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-          nowStr,
-          sourceTableId,
-        );
+        syncTableStatusFromOrders(db, sourceTableId, nowStr);
         db.prepare("UPDATE tables SET status = 'occupied', updated_at = ? WHERE id = ?").run(
           nowStr,
           target_table_id,
@@ -756,6 +752,23 @@ router.patch('/:id/status', requirePermission('tables.manage'), (req: Request, r
     const table = db.prepare('SELECT * FROM tables WHERE id = ?').get(req.params.id);
     if (!table) {
       return res.status(404).json({ error: 'Table not found' });
+    }
+
+    if (['available', 'cleaning', 'reserved'].includes(status)) {
+      const { hasActiveOrder, hasHeldOrder } = hasTableActiveOrHeldOrder(
+        db,
+        req.params.id as string,
+      );
+      if (hasActiveOrder) {
+        return res
+          .status(409)
+          .json({ error: 'Table has an active order and cannot change status manually' });
+      }
+      if (hasHeldOrder) {
+        return res
+          .status(409)
+          .json({ error: 'Table has a held order and cannot change status manually' });
+      }
     }
 
     if (normalizedReservationCustomerId) {

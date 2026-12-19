@@ -1,6 +1,19 @@
 import type { CurrencyUnitAdapter } from '@/lib/countries';
 
 /**
+ * Normalizes Arabic-Indic (`٠-٩`), Eastern Arabic/Persian (`۰-۹`), and Arabic decimal (`٫`) /
+ * grouping (`٬`) separators into standard ASCII decimal text before numeric parsing.
+ */
+export function normalizeArabicDigits(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/\u066B/g, '.')
+    .replace(/[\u066C\s]/g, '');
+}
+
+/**
  * Single home for display-amount → integer-cents conversion (issue #279).
  * The adapter's `toStored` returns MAJOR units (Rial for IRR/Toman — the
  * adapter folds the Toman-to-Rial ratio itself), so multiplying by the
@@ -14,8 +27,9 @@ export function displayAmountToCents(
   unitAdapter: Pick<CurrencyUnitAdapter, 'toStored'>,
   minorFactor: number,
 ): number | null {
-  if (raw.trim() === '') return null;
-  const n = Number(raw);
+  const normalized = normalizeArabicDigits(raw);
+  if (normalized === '') return null;
+  const n = Number(normalized);
   if (!Number.isFinite(n) || n < 0) return null;
   return Math.round(unitAdapter.toStored(n) * minorFactor);
 }

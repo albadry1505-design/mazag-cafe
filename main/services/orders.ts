@@ -212,9 +212,10 @@ export function recomputeOrderTotals(input: RecomputeOrderTotalsInput): Recomput
       const lineTaxNum = out.taxAmount;
       const newSnapshotJson = out.snapshotJson!;
       const newBreakdownJson = JSON.stringify(out.breakdown);
-      const newItemTotal = Number(
-        (itemSub + (item.tax_type === 'inclusive' ? 0 : lineTaxNum)).toFixed(decimals),
-      );
+      const newItemTotal = new Decimal(itemSub)
+        .plus(item.tax_type === 'inclusive' ? 0 : lineTaxNum)
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber();
 
       if (
         item.tax_amount !== lineTaxNum ||

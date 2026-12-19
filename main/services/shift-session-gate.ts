@@ -71,21 +71,24 @@ const BUILT_IN_PAYMENT_METHODS = new Set(['cash', 'card', 'wallet']);
  * a validation error.
  */
 export function isCashTender(db: ReturnType<typeof getDatabase>, payment: unknown): boolean {
-  const method = (payment as { method?: unknown } | null)?.method;
-  if (typeof method !== 'string') return false;
-  if (BUILT_IN_PAYMENT_METHODS.has(method)) return method === 'cash';
+  const rawMethod = (payment as { method?: unknown } | null)?.method;
+  if (typeof rawMethod !== 'string') return false;
+  const trimmed = rawMethod.trim();
+  if (!trimmed) return false;
+  const normalized = trimmed.toLowerCase();
+  if (BUILT_IN_PAYMENT_METHODS.has(normalized)) return normalized === 'cash';
   const row = (
-    method === 'custom'
+    normalized === 'custom'
       ? db
           .prepare('SELECT name FROM payment_methods WHERE id = ? AND is_active = 1')
           .get((payment as { payment_method_id?: unknown }).payment_method_id)
       : db
           .prepare(
-            'SELECT name FROM payment_methods WHERE lower(name) = lower(?) AND is_active = 1',
+            'SELECT name FROM payment_methods WHERE lower(trim(name)) = lower(?) AND is_active = 1',
           )
-          .get(method)
+          .get(trimmed)
   ) as { name?: string } | undefined;
-  return typeof row?.name === 'string' && row.name.toLowerCase() === 'cash';
+  return typeof row?.name === 'string' && row.name.trim().toLowerCase() === 'cash';
 }
 
 /**

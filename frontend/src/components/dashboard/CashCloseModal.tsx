@@ -20,6 +20,7 @@ import {
   Loader2,
   Printer,
   AlertTriangle,
+  CheckCircle2,
   X,
   Check,
   ArrowLeft,
@@ -31,6 +32,7 @@ import {
   MessageCircle,
 } from 'lucide-react';
 import type { CashCloseModel } from '@/hooks/useCashClose';
+import { DayShiftsBreakdown } from '@/components/dashboard/DayShiftsBreakdown';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -45,9 +47,11 @@ import { SendWhatsAppReportModal } from '@/components/dashboard/SendWhatsAppRepo
 export function CashCloseModal({
   model,
   dailySalesExport,
+  onCloseBlockingShift,
 }: {
   model: CashCloseModel;
   dailySalesExport?: { busy: boolean; exportPdf: (businessDate: string) => void };
+  onCloseBlockingShift?: (sessionId: number) => void;
 }) {
   const {
     closeOpen,
@@ -66,6 +70,8 @@ export function CashCloseModal({
     setOpeningFloatInput,
     countedInput,
     setCountedInput,
+    notesInput = '',
+    setNotesInput,
     submittingClose,
     submitError,
     alreadyClosedOverride,
@@ -74,6 +80,8 @@ export function CashCloseModal({
     expectedCashTotalCents,
     varianceCents,
     closedZ,
+    dayShifts = [],
+    dayShiftsSummary = null,
     printingZ,
     exportingReport,
     exportReport,
@@ -99,6 +107,35 @@ export function CashCloseModal({
   } = model;
   const tPos = useTranslations('pos');
   const blockingOpenShift = xReport?.blockingOpenShift ?? null;
+  const effectiveDayShifts =
+    dayShifts.length > 0 ? dayShifts : (xReport?.dayShifts ?? []);
+  const effectiveDayShiftsSummary =
+    dayShiftsSummary ?? xReport?.dayShiftsSummary ?? null;
+  const isOpeningFloatLocked = xReport?.openingFloatCents !== null && xReport?.openingFloatCents !== undefined;
+  const shiftBreakdownLabels = {
+    title: t('dayShiftsTitle', { count: effectiveDayShifts.length }),
+    subtitle: t('dayShiftsSubtitle'),
+    empty: t('dayShiftsEmpty'),
+    aggregatedTotal: t('dayShiftsAggregatedTotal', { count: effectiveDayShifts.length }),
+    shiftNumber: (num: number) => t('shiftNumberLabel', { number: num }),
+    statusOpen: t('shiftStatusOpen'),
+    statusClosed: t('shiftStatusClosed'),
+    openedBy: (name: string) => t('shiftOpenedBy', { name }),
+    closedBy: (name: string) => t('shiftClosedBy', { name }),
+    sales: t('shiftDetailsSales'),
+    net: t('shiftDetailsNet'),
+    bills: t('shiftDetailsBills'),
+    refunds: t('shiftDetailsRefunds'),
+    openingFloat: t('shiftDetailsFloat'),
+    expectedCash: t('shiftDetailsExpected'),
+    countedCash: t('shiftDetailsCounted'),
+    variance: t('shiftDetailsVariance'),
+    payments: t('ticketSectionPayments'),
+    payIn: t('payIn'),
+    payOut: t('payOut'),
+    safeDrop: t('safeDrop'),
+    closeShiftNow: t('closeOpenShiftNow'),
+  };
   const dailySalesDate =
     closeStep === 3 ? closedZ?.business_date : xReport?.businessDate || (xReport && businessDate);
   const exportMenu = (report: 'x' | 'z') => (
@@ -156,7 +193,7 @@ export function CashCloseModal({
         }}
       >
         <DialogContent
-          className="sm:max-w-lg max-h-[90vh] flex flex-col"
+          className="sm:max-w-2xl max-h-[90vh] flex flex-col"
           // The browser-native date picker popup renders outside the Radix
           // portal; without this, clicking a day closes the modal and the
           // date selection is swallowed. Spec requires past-date late closes.
@@ -164,11 +201,15 @@ export function CashCloseModal({
         >
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2">
-              <Lock size={18} className="text-foreground" />
-              {t('closeShift')}
-              {xReport && (
+              {closeStep === 3 ? (
+                <CheckCircle2 size={18} className="text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <Lock size={18} className="text-foreground" />
+              )}
+              {closeStep === 3 ? t('dayCloseReportTitle') : t('closeShift')}
+              {(closedZ?.business_date || xReport?.businessDate) && (
                 <span className="ms-2 text-sm font-normal text-muted-foreground">
-                  <Ltr>{xReport.businessDate}</Ltr>
+                  <Ltr>{closeStep === 3 ? closedZ?.business_date : xReport?.businessDate}</Ltr>
                 </span>
               )}
             </DialogTitle>
@@ -301,26 +342,66 @@ export function CashCloseModal({
                       <div
                         role="alert"
                         data-testid="day-close-open-shift-blocker"
-                        className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900"
+                        className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 p-3 text-sm text-amber-900 dark:text-amber-200"
                       >
-                        <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-700" />
-                        <div className="space-y-1">
+                        <AlertTriangle size={16} className="shrink-0 mt-0.5 text-amber-700 dark:text-amber-400" />
+                        <div className="space-y-2 flex-1">
                           <p className="font-medium">{tPos('dayCloseBlockedByOpenShiftTitle')}</p>
-                          <p className="text-xs text-amber-800">
+                          <p className="text-xs text-amber-800 dark:text-amber-300">
                             {tPos('dayCloseBlockedByOpenShiftHint', {
                               id: blockingOpenShift.id,
                               name: blockingOpenShift.opened_by_name,
                             })}
                           </p>
                           {(xReport.openShifts?.length ?? 0) > 1 && (
-                            <ul className="list-disc ps-4 pt-1 text-xs text-amber-800">
+                            <ul className="list-disc ps-4 pt-1 text-xs text-amber-800 dark:text-amber-300 space-y-1">
                               {xReport.openShifts?.map((s) => (
-                                <li key={s.id}>
-                                  #{s.id} - {s.opened_by_name}
+                                <li key={s.id} className="flex items-center justify-between gap-2">
+                                  <span>
+                                    #{s.id} - {s.opened_by_name}
+                                  </span>
+                                  {onCloseBlockingShift && (
+                                    <Button
+                                      type="button"
+                                      size="sm"
+                                      variant="outline"
+                                      className="h-6 px-2 text-[11px] border-amber-400"
+                                      onClick={() => onCloseBlockingShift(s.id)}
+                                    >
+                                      {t('closeOpenShiftNow')}
+                                    </Button>
+                                  )}
                                 </li>
                               ))}
                             </ul>
                           )}
+                          {onCloseBlockingShift && (xReport.openShifts?.length ?? 0) <= 1 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-8 border-amber-400 bg-white/80 dark:bg-amber-950/60 text-amber-900 dark:text-amber-100"
+                              onClick={() => onCloseBlockingShift(blockingOpenShift.id)}
+                            >
+                              <Lock size={13} />
+                              {t('closeOpenShiftNow')}
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {xReport.unpaidOrders && xReport.unpaidOrders.count > 0 && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200">
+                        <AlertTriangle size={15} className="shrink-0 mt-0.5 text-amber-600" />
+                        <div>
+                          <p className="font-medium">
+                            {t('dayCloseUnpaidWarningTitle', { count: xReport.unpaidOrders.count })}
+                          </p>
+                          <p className="text-amber-800 dark:text-amber-300 mt-0.5">
+                            {t('dayCloseUnpaidWarningHint', {
+                              amount: fmt(xReport.unpaidOrders.pending_cents / minorFactor),
+                            })}
+                          </p>
                         </div>
                       </div>
                     )}
@@ -409,6 +490,17 @@ export function CashCloseModal({
                         </ul>
                       )}
                     </div>
+                    {!selectedSessionId && (
+                      <DayShiftsBreakdown
+                        shifts={effectiveDayShifts}
+                        summary={effectiveDayShiftsSummary}
+                        minorFactor={minorFactor}
+                        fmt={fmt}
+                        compact
+                        onCloseOpenShift={onCloseBlockingShift}
+                        labels={shiftBreakdownLabels}
+                      />
+                    )}
                   </>
                 )}
               </div>
@@ -458,20 +550,60 @@ export function CashCloseModal({
                     min={0}
                     step={unitAdapter.step}
                     value={openingFloatInput}
-                    onChange={(e) => setOpeningFloatInput(e.target.value)}
-                    className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground outline-none focus:ring-2 focus:ring-brand/30"
+                    readOnly={isOpeningFloatLocked}
+                    onChange={(e) => {
+                      if (isOpeningFloatLocked) return;
+                      setOpeningFloatInput(e.target.value);
+                    }}
+                    placeholder="0"
+                    className={`w-full px-3 py-2 text-sm border border-border rounded-lg outline-none focus:ring-2 focus:ring-brand/30 ${
+                      isOpeningFloatLocked
+                        ? 'bg-muted/60 text-muted-foreground cursor-not-allowed'
+                        : 'bg-background text-foreground'
+                    }`}
                   />
-                  {xReport.priorBusinessDate === null && (
-                    <p className="text-xs text-amber-700 mt-1">{t('noPriorCloseHint')}</p>
+                  {isOpeningFloatLocked ? (
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {t('openingFloatLockedHint')}
+                    </p>
+                  ) : (
+                    xReport.priorBusinessDate === null && (
+                      <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">
+                        {t('noPriorCloseHint')}
+                      </p>
+                    )
                   )}
                 </div>
                 <div>
-                  <label
-                    htmlFor="counted-cash"
-                    className="block text-sm text-muted-foreground mb-1"
-                  >
-                    {t('countedCash')}
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label
+                      htmlFor="counted-cash"
+                      className="block text-sm text-muted-foreground"
+                    >
+                      {t('countedCash')}
+                    </label>
+                    {effectiveDayShiftsSummary && effectiveDayShiftsSummary.closed_shifts > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCountedInput(
+                            unitAdapter
+                              .toDisplay(
+                                effectiveDayShiftsSummary.total_counted_cash_cents / minorFactor,
+                              )
+                              .toString(),
+                          )
+                        }
+                        className="text-xs font-medium text-brand hover:underline"
+                      >
+                        {t('useShiftsCountedCash', {
+                          amount: fmt(
+                            effectiveDayShiftsSummary.total_counted_cash_cents / minorFactor,
+                          ),
+                        })}
+                      </button>
+                    )}
+                  </div>
                   <input
                     id="counted-cash"
                     type="number"
@@ -480,9 +612,34 @@ export function CashCloseModal({
                     step={unitAdapter.step}
                     value={countedInput}
                     onChange={(e) => setCountedInput(e.target.value)}
+                    placeholder="0"
                     className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground outline-none focus:ring-2 focus:ring-brand/30"
                   />
+                  {!amountsValid && (
+                    <p className="text-xs text-muted-foreground mt-1">
+                      {t('enterCountedCashHint')}
+                    </p>
+                  )}
                 </div>
+                {setNotesInput && (
+                  <div>
+                    <label
+                      htmlFor="day-close-notes"
+                      className="block text-sm text-muted-foreground mb-1"
+                    >
+                      {t('closureNotes')}
+                    </label>
+                    <textarea
+                      id="day-close-notes"
+                      rows={2}
+                      maxLength={500}
+                      value={notesInput}
+                      onChange={(e) => setNotesInput(e.target.value)}
+                      placeholder={t('dayCloseNotesPlaceholder')}
+                      className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background text-foreground outline-none focus:ring-2 focus:ring-brand/30 resize-none"
+                    />
+                  </div>
+                )}
                 {/* Two hero numbers dominate step 2: expected (left) and
               variance (right). Same color logic as the existing
               variance box. */}
@@ -521,11 +678,21 @@ export function CashCloseModal({
           view as the form. */}
             {closeStep === 3 && closedZ && (
               <div className="space-y-3">
-                <div className="flex justify-end">
+                <div
+                  role="status"
+                  data-testid="day-closed-confirmation"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2.5 text-sm text-emerald-800 dark:text-emerald-200"
+                >
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 size={16} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className="font-medium">
+                      {t('dayClosedSuccessBanner', { zNumber: closedZ.z_number })}
+                    </span>
+                  </div>
                   <button
                     type="button"
                     onClick={closeAnotherDay}
-                    className="text-xs font-medium text-brand hover:underline focus:outline-none focus:ring-2 focus:ring-brand/30 rounded px-1 py-0.5"
+                    className="shrink-0 text-xs font-medium text-brand hover:underline focus:outline-none focus:ring-2 focus:ring-brand/30 rounded px-1 py-0.5"
                     disabled={submittingClose || printingZ}
                   >
                     {t('closeAnotherDay')}
@@ -571,6 +738,16 @@ export function CashCloseModal({
                     {t('billsCount', { count: closedZ.bill_count })}
                   </p>
                 </div>
+                {effectiveDayShifts.length > 0 && (
+                  <DayShiftsBreakdown
+                    shifts={effectiveDayShifts}
+                    summary={effectiveDayShiftsSummary}
+                    minorFactor={minorFactor}
+                    fmt={fmt}
+                    compact
+                    labels={shiftBreakdownLabels}
+                  />
+                )}
                 {closedZ.notes && (
                   <div className="rounded-lg border border-border p-3 bg-muted/40">
                     <p className="text-xs text-muted-foreground">{t('closureNotes')}</p>

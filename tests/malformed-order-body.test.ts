@@ -18,11 +18,18 @@ Module._load = function (request: string, parent: unknown, isMain: boolean) {
   return originalLoad.apply(this, arguments as any);
 };
 
-async function postRaw(baseUrl: string, pathName: string, rawBody: string, operationId?: string) {
+async function postRaw(
+  baseUrl: string,
+  pathName: string,
+  rawBody: string,
+  operationId?: string,
+  headers: Record<string, string> = {},
+) {
   const response = await fetch(`${baseUrl}${pathName}`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
+      ...headers,
       ...(operationId ? { 'x-operation-id': operationId } : {}),
     },
     body: rawBody,
@@ -31,15 +38,21 @@ async function postRaw(baseUrl: string, pathName: string, rawBody: string, opera
 }
 
 async function main() {
-  const { initDatabase, closeDatabase } = await import('../main/db');
+  const { initDatabase, getDatabase, closeDatabase } = await import('../main/db');
   const { startServer, stopServer, getServerPort } = await import('../main/server');
+  const { seedOwnerUser } = require('./helpers/test-setup');
   initDatabase();
+  const { authHeader } = seedOwnerUser(getDatabase());
   await startServer();
   const baseUrl = `http://127.0.0.1:${getServerPort()}`;
   const operationId = '55555555-5555-4555-8555-555555555555';
 
   try {
-    const create = await postRaw(baseUrl, '/api/orders', '{"items": [', operationId);
+    // Protected routes reject unauthenticated requests BEFORE parsing JSON body
+    const unauthCreate = await postRaw(baseUrl, '/api/orders', '{"items": [', operationId);
+    assert.equal(unauthCreate.status, 401);
+
+    const create = await postRaw(baseUrl, '/api/orders', '{"items": [', operationId, authHeader);
     assert.equal(create.status, 400);
     assert.equal(create.body.reason_code, 'validation.rejected');
     assert.equal(create.body.display_code, 'malformed_body');
@@ -48,17 +61,29 @@ async function main() {
     assert.equal(create.body.outcome, 'not_applied');
     assert.equal(create.body.correlation_id, operationId);
 
-    const append = await postRaw(baseUrl, '/api/orders/order-1/items?x=1', '{nope', operationId);
+    const append = await postRaw(
+      baseUrl,
+      '/api/orders/order-1/items?x=1',
+      '{nope',
+      operationId,
+      authHeader,
+    );
     assert.equal(append.status, 400);
     assert.equal(append.body.reason_code, 'validation.rejected');
     assert.equal(append.body.display_code, undefined);
     assert.equal(append.body.operation, 'order.append');
 
-    const mixedCreate = await postRaw(baseUrl, '/API/ORDERS', '{nope', operationId);
+    const mixedCreate = await postRaw(baseUrl, '/API/ORDERS', '{nope', operationId, authHeader);
     assert.equal(mixedCreate.body.reason_code, 'validation.rejected');
     assert.equal(mixedCreate.body.operation, 'order.create');
 
-    const mixedAppend = await postRaw(baseUrl, '/api/orders/123/ITEMS', '{nope', operationId);
+    const mixedAppend = await postRaw(
+      baseUrl,
+      '/api/orders/123/ITEMS',
+      '{nope',
+      operationId,
+      authHeader,
+    );
     assert.equal(mixedAppend.body.reason_code, 'validation.rejected');
     assert.equal(mixedAppend.body.operation, 'order.append');
 

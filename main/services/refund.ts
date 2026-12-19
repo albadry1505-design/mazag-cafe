@@ -19,6 +19,8 @@ import {
   requireOpenSessionForCashTender,
 } from './shift-session-gate';
 import { ROLE_ACCESS } from '../../shared/role-permissions';
+import { parseAppliedCharges } from '../../shared/charges';
+import { allocateMinorUnits, parseTaxSnapshot } from './bill-item-projection';
 import {
   getCurrencyMinorUnitFactor,
   resolveRegionalSnapshot,
@@ -30,6 +32,158 @@ type Database = ReturnType<typeof getDatabase>;
 // Kept in sync with the 1:1 rate in main/routes/bills.ts — loyalty points equal currency units.
 const LOYALTY_REDEMPTION_RATE = 1;
 const REFUND_ITEM_ELIGIBLE_STATUSES = ['preparing', 'ready', 'served', 'completed'];
+const BUILT_IN_REFUND_METHODS = new Set(['cash', 'card', 'wallet']);
+
+/** Normalizes and validates refund method against built-in methods or active custom payment methods. */
+export function resolveCanonicalRefundMethod(db: Database, rawMethod: unknown): string {
+  if (typeof rawMethod !== 'string') {
+    throw httpError('Refund method is required', 400, 'method_required');
+  }
+  const trimmed = rawMethod.trim();
+  if (!trimmed) {
+    throw httpError('Refund method is required', 400, 'method_required');
+  }
+  if (trimmed.length > 60) {
+    throw httpError('Invalid refund method', 400, 'method_invalid');
+  }
+  const lower = trimmed.toLowerCase();
+  if (BUILT_IN_REFUND_METHODS.has(lower)) {
+    return lower;
+  }
+  const custom = db
+    .prepare(
+      'SELECT name FROM payment_methods WHERE lower(trim(name)) = ? AND is_active = 1 LIMIT 1',
+    )
+    .get(lower) as { name?: string } | undefined;
+  if (!custom?.name) {
+    throw httpError('Invalid or inactive refund method', 400, 'method_invalid');
+  }
+  return custom.name.trim();
+}
+
+/**
+ * Computes per-order-item refundable minor units on a bill, distributing bill-level discounts and
+ * round-off proportionally across all original non-cancelled bill items (including previously refunded items).
+ */
+export function computeBillItemRefundableCentsMap(
+  db: Database,
+  billId: string | number,
+  currency?: string,
+): Map<number, number> {
+  const result = new Map<number, number>();
+  const effectiveCurrency = currency || getTenantCurrency(db);
+  const minorFactor = getCurrencyMinorUnitFactor(effectiveCurrency);
+
+  const bill = db
+    .prepare(
+      `SELECT id, order_id, split_group_id, discount_amount, round_off,
+              delivery_charge, packaging_charge, service_charge, charges_breakdown, tax_snapshot, total
+       FROM bills WHERE id = ?`,
+    )
+    .get(billId) as
+    | {
+        id: number;
+        order_id: number;
+        split_group_id: string | null;
+        discount_amount: number | null;
+        round_off: number | null;
+        delivery_charge: number | null;
+        packaging_charge: number | null;
+        service_charge: number | null;
+        charges_breakdown: string | null;
+        tax_snapshot: string | null;
+        total: number | null;
+      }
+    | undefined;
+  if (!bill) return result;
+
+  const cohort = (
+    bill.split_group_id
+      ? db
+          .prepare(
+            `SELECT oi.id, oi.total, oi.quantity, bi.quantity AS alloc_qty
+             FROM bill_items bi
+             JOIN order_items oi ON oi.id = bi.order_item_id
+             WHERE bi.bill_id = ?
+               AND COALESCE(oi.status, '') NOT IN ('cancelled', 'voided', 'void_adjustment')
+             ORDER BY oi.id ASC`,
+          )
+          .all(bill.id)
+      : db
+          .prepare(
+            `SELECT oi.id, oi.total, oi.quantity, oi.quantity AS alloc_qty
+             FROM order_items oi
+             WHERE oi.order_id = ?
+               AND COALESCE(oi.status, '') NOT IN ('cancelled', 'voided', 'void_adjustment')
+             ORDER BY oi.id ASC`,
+          )
+          .all(bill.order_id)
+  ) as Array<{ id: number; total: number; quantity: number; alloc_qty: number }>;
+
+  if (cohort.length === 0) return result;
+
+  const discountCents = Math.round(Number(bill.discount_amount || 0) * minorFactor);
+  const roundOffCents = Math.round(Number(bill.round_off || 0) * minorFactor);
+
+  if (discountCents === 0 && roundOffCents === 0) {
+    for (const row of cohort) {
+      const qty = Number(row.quantity) || 1;
+      const ratio = Number(row.alloc_qty) / Math.max(qty, 1e-9);
+      result.set(Number(row.id), Math.max(0, Math.round(Number(row.total) * ratio * minorFactor)));
+    }
+    return result;
+  }
+
+  let otherChargesCents = 0;
+  for (const charge of parseAppliedCharges(bill.charges_breakdown)) {
+    if (charge.waived) continue;
+    if (charge.id === 'service_charge' || charge.id === 'packaging_charge') continue;
+    otherChargesCents += Math.max(0, Math.round(Number(charge.amount || 0) * minorFactor));
+  }
+
+  let chargeExclTaxCents = 0;
+  const parsedSnap = parseTaxSnapshot(bill.tax_snapshot);
+  const snapList = Array.isArray(parsedSnap) ? parsedSnap : parsedSnap ? [parsedSnap] : [];
+  for (const entry of snapList) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rec = entry as Record<string, unknown>;
+    if (typeof rec.chargeKind !== 'string' || !Array.isArray(rec.lines)) continue;
+    for (const line of rec.lines) {
+      if (!line || typeof line !== 'object') continue;
+      const lineRec = line as Record<string, unknown>;
+      if (lineRec.taxBehavior === 'inclusive') continue;
+      chargeExclTaxCents += Math.max(0, Math.round(Number(lineRec.taxAmount || 0) * minorFactor));
+    }
+  }
+
+  const standardChargesCents = Math.round(
+    (Number(bill.delivery_charge || 0) +
+      Number(bill.packaging_charge || 0) +
+      Number(bill.service_charge || 0)) *
+      minorFactor,
+  );
+  const nonItemCents = standardChargesCents + otherChargesCents + chargeExclTaxCents;
+  const itemPoolCents = Math.max(
+    0,
+    Math.round(Number(bill.total || 0) * minorFactor) - nonItemCents,
+  );
+
+  const weights = cohort.map((row) => {
+    const qty = Number(row.quantity) || 1;
+    const ratio = Number(row.alloc_qty) / Math.max(qty, 1e-9);
+    return Math.max(0, Math.round(Number(row.total) * ratio * minorFactor));
+  });
+  if (weights.every((w) => w === 0)) {
+    for (const row of cohort) result.set(Number(row.id), 0);
+    return result;
+  }
+
+  const allocated = allocateMinorUnits(itemPoolCents, weights);
+  for (let i = 0; i < cohort.length; i++) {
+    result.set(Number(cohort[i].id), allocated[i]);
+  }
+  return result;
+}
 
 export const REFUND_MANAGER_WINDOWS = ['30m', '1h', '2h', '4h', 'same_business_day'] as const;
 export type RefundManagerWindow = (typeof REFUND_MANAGER_WINDOWS)[number];
@@ -199,6 +353,7 @@ export interface ValidatedRefundPreconditions {
   item: RefundOrderItemRecord | null;
   amountCents: number;
   currency: string;
+  method: string;
 }
 
 /** Check whether a bill/order requires owner PIN approval (outside manager window or manager approvals disabled). */
@@ -262,7 +417,8 @@ export function validateRefundPreconditions(
   },
   nowMs: number = Date.now(),
 ): ValidatedRefundPreconditions {
-  requireOpenSessionForCashTender(db, [{ method: req.method }], req.createdByUserId);
+  const method = resolveCanonicalRefundMethod(db, req.method);
+  requireOpenSessionForCashTender(db, [{ method }], req.createdByUserId);
 
   const { lateRefund, bill } = checkIsLateRefund(db, req.billId, nowMs);
 
@@ -302,7 +458,12 @@ export function validateRefundPreconditions(
     if (!REFUND_ITEM_ELIGIBLE_STATUSES.includes(item.status as string)) {
       throw httpError('Item is not eligible for refund', 409, 'item_status_ineligible');
     }
-    const itemAmountCents = Math.round(Number(item.total) * minorFactor);
+    const itemRefundableMap = computeBillItemRefundableCentsMap(db, req.billId, currency);
+    const itemAmountCents =
+      itemRefundableMap.get(Number(item.id)) ?? Math.round(Number(item.total) * minorFactor);
+    if (itemAmountCents <= 0) {
+      throw httpError('Item has nothing left to refund', 400, 'nothing_to_refund');
+    }
     if (amountCents !== undefined && amountCents !== itemAmountCents) {
       throw httpError(
         "Refund amount does not match the item's refundable total",
@@ -316,10 +477,7 @@ export function validateRefundPreconditions(
   if (amountCents === undefined || !Number.isSafeInteger(amountCents) || amountCents <= 0) {
     throw httpError('Refund amount is required', 400, 'amount_required');
   }
-  if (!req.method || typeof req.method !== 'string' || req.method.length > 60) {
-    throw httpError('Refund method is required', 400, 'method_required');
-  }
-  const isStoreCreditRefund = req.method === 'wallet';
+  const isStoreCreditRefund = method === 'wallet';
   if (isStoreCreditRefund) {
     const loyaltyEnabled = ['true', '1'].includes(getSettingValue('loyalty_enabled') || '');
     if (!loyaltyEnabled) throw httpError('Store credit is not enabled', 400, 'wallet_disabled');
@@ -341,7 +499,7 @@ export function validateRefundPreconditions(
       'amount_exceeds_refundable',
     );
 
-  return { lateRefund, bill, item, amountCents, currency };
+  return { lateRefund, bill, item, amountCents, currency, method };
 }
 
 /** Validates, authorizes, and persists a refund inside an active transaction. */
@@ -373,13 +531,13 @@ export function createRefund(db: Database, req: RefundRequest): RefundResult {
   }
 
   const nowMs = Date.now();
-  const { lateRefund, bill, item, amountCents, currency } = validateRefundPreconditions(
+  const { lateRefund, bill, item, amountCents, currency, method } = validateRefundPreconditions(
     db,
     req,
     nowMs,
   );
   const minorFactor = getCurrencyMinorUnitFactor(currency);
-  const isStoreCreditRefund = req.method === 'wallet';
+  const isStoreCreditRefund = method === 'wallet';
   const { paidCents, refundedCents } = getRefundableBalance(db, req.billId, currency);
 
   let approver: { id: string } | null = null;
@@ -540,7 +698,7 @@ export function createRefund(db: Database, req: RefundRequest): RefundResult {
       req.billId,
       req.orderItemId ?? null,
       amountCents,
-      req.method,
+      method,
       req.reason ?? null,
       req.shiftId ?? null,
       approver.id,
@@ -582,7 +740,7 @@ export function createRefund(db: Database, req: RefundRequest): RefundResult {
       refundId: insertResult.lastInsertRowid,
       billId: req.billId,
       amountCents,
-      method: req.method,
+      method,
       lateRefund,
       approvedBy: approver.id,
       reason: req.reason ?? null,

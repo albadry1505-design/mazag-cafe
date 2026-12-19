@@ -3,106 +3,88 @@
 import axios, { AxiosInstance } from 'axios';
 import toast from 'react-hot-toast';
 import {
-  ArrowRightLeft,
+  ArrowLeftRight,
   Bell,
-  CheckCircle2,
   ChefHat,
-  Circle,
   Delete,
-  Flame,
   KeyRound,
   LayoutGrid,
   LogOut,
   Mail,
-  Minus,
-  Plus,
   RefreshCw,
-  Send,
   ShoppingCart,
   Smartphone,
-  SquarePen,
-  Trash2,
   UserRound,
+  WifiOff,
+  X,
+  Zap,
 } from 'lucide-react';
 import { Drawer, DrawerContent, DrawerTrigger } from '@/components/ui/drawer';
 import { Button } from '@/components/ui/button';
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parsePhone } from '@/lib/phone';
 import { useSyncServerLanguage } from '@/lib/i18n';
-import { useTranslations, type AppConfig } from 'use-intl';
+import { useTranslations } from 'use-intl';
 import { Ltr } from '@/components/layout/Ltr';
 import { toastApiError } from '@/lib/api-error';
 import { parseLoginFailure } from '@/lib/login-errors';
 import { formatCurrencyForTenant } from '@/lib/countries';
 import { createPaymentIdempotencyKey } from '@/lib/payment-idempotency';
-import { formatItemHeading } from '@/lib/printer/item-heading';
 import { generateCartItemId } from '@/lib/cart-identity';
 import { productNeedsCustomizer, scannedVariantNeedsCustomizer } from '@/lib/product-variants';
 import AddonModal from '@/components/pos/AddonModal';
 import ProductGrid from '@/components/pos/ProductGrid';
-import type { PosCategorySort, PosItemSort } from '@/lib/pos-sort';
+import { SplitCheckModal } from '@/components/pos/SplitCheckModal';
 import MoveTableModal from '@/components/tables/MoveTableModal';
 import { AccountCredentialsDialog } from '@/components/auth/AccountCredentialsDialog';
 import { ROLE_LABEL_KEYS } from '@/lib/i18n-enums';
 import { tenantCan } from '@/lib/permissions';
+import { usePosSettingsStore, type ProductTileSize } from '@/store/pos-settings';
 import type {
+  Addon,
+  Bill,
+  Category,
+  Order,
+  Product,
+  ProductVariant,
   Table as FullTable,
   Tenant,
-  Product,
-  Addon,
-  CartItem,
-  Category,
-  ProductVariant,
 } from '@/lib/types';
 import { cartItemToOrderItem } from '@/lib/cart-order-item';
-
-type User = {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  has_pin?: boolean;
-  permission_ids?: string[];
-};
-type PinUser = { id: string; name: string; role: string };
-type Table = {
-  id: string;
-  name?: string;
-  number?: string;
-  status?: string;
-  activeOrder?: Order | null;
-  current_order?: Order | null;
-};
-type OrderItem = {
-  id: number;
-  product_name: string;
-  quantity: number;
-  status: string;
-  special_instructions?: string | null;
-  variant_selection?: unknown;
-};
-type Order = {
-  id: number;
-  order_number: string;
-  table_id?: string | null;
-  status: string;
-  items?: OrderItem[];
-  customer?: { id: string; name: string; phone?: string } | null;
-};
-type DraftLine = CartItem;
-type ServerAppInfo = {
-  country: string;
-  currency: string;
-  currency_symbol: string;
-  currency_position: 'prefix' | 'suffix';
-  currency_fraction_digits: number;
-  category_sort?: PosCategorySort;
-  item_sort?: PosItemSort;
-};
-
-type ServerAppKey = keyof AppConfig['Messages']['serverApp'];
+import {
+  calculateDraftTotal,
+  clearDraftsStorage,
+  emptyTableDraft,
+  getActiveOrderOfTable,
+  getDraftLineCount,
+  getReadyItemCount,
+  loadDraftsFromStorage,
+  parseVariantSelectionName,
+  saveDraftsToStorage,
+  sendAttemptSignature,
+  TAKEAWAY_KEY,
+  type CustomerSearchResult,
+  type DraftLine,
+  type HeldOrderSummary,
+  type PinUser,
+  type SendSnapshot,
+  type ServerAppInfo,
+  type ServerOrder,
+  type ServerOrderItem,
+  type ServerTable,
+  type ServerUser,
+  type TableDraft,
+  type TableFilter,
+} from '@/components/server-app/types';
+import { ServerTablesPanel } from '@/components/server-app/ServerTablesPanel';
+import { ServerTicketPanel } from '@/components/server-app/ServerTicketPanel';
+import { ServerManagerPinModal } from '@/components/server-app/ServerManagerPinModal';
+import { ServerBillPreviewModal } from '@/components/server-app/ServerBillPreviewModal';
+import { ServerPaymentModal } from '@/components/server-app/ServerPaymentModal';
 
 const TOKEN_KEY = 'flocafe:server-app-token';
+const RUSH_BILL_WITH_KOT_KEY = 'flocafe:server-app-rush-bill-with-kot';
+const POLL_INTERVAL_MS = 7000;
 
 function createApi(): AxiosInstance {
   const api = axios.create({ baseURL: window.location.origin, timeout: 10000 });
@@ -125,40 +107,6 @@ function createApi(): AxiosInstance {
   return api;
 }
 
-function itemStatusIcon(status: string, t: (key: ServerAppKey) => string) {
-  if (status === 'preparing')
-    return (
-      <Flame
-        size={15}
-        className="text-orange-500 dark:text-orange-400"
-        aria-label={t('statusPreparing')}
-      />
-    );
-  if (status === 'ready')
-    return (
-      <Bell
-        size={15}
-        className="text-emerald-600 dark:text-emerald-400"
-        aria-label={t('statusReady')}
-      />
-    );
-  if (status === 'served')
-    return (
-      <CheckCircle2
-        size={15}
-        className="text-blue-600 dark:text-blue-400"
-        aria-label={t('statusServed')}
-      />
-    );
-  return (
-    <Circle
-      size={15}
-      className="text-gray-400 dark:text-gray-500"
-      aria-label={t('statusWaiting')}
-    />
-  );
-}
-
 function money(value: number | string, regional: ServerAppInfo | null) {
   return formatCurrencyForTenant(
     Number(value || 0),
@@ -167,45 +115,23 @@ function money(value: number | string, regional: ServerAppInfo | null) {
   );
 }
 
-type SendSnapshot = {
-  tableId: string;
-  requestTableId?: string;
-  tableName: string | undefined;
-  orderId: number | null;
-  orderCustomer: Order['customer'] | null;
-  existingItemIds: Set<number>;
-  draftLines: DraftLine[];
-  customerName: string;
-  customerPhone: string;
-  orderNotes: string;
-};
-
-function sendAttemptSignature(
-  tableId: string,
-  draft: DraftLine[],
-  customerName: string,
-  customerPhone: string,
-  orderNotes: string,
-): string {
-  const items = draft.map((line) => `${line.id}:${line.quantity}`).join('|');
-  return `${tableId}|${items}|${customerName.trim()}|${customerPhone.trim()}|${orderNotes.trim()}`;
-}
+type ManagerPinAction =
+  | { kind: 'void_item'; orderId: number; itemId: number; label: string }
+  | { kind: 'cancel_order'; orderId: number; orderNumber: string };
 
 export default function ServerStandalonePage() {
   // Syncs tenant language preference from /api/server-app/info.
   useSyncServerLanguage('/api/server-app/info');
   const t = useTranslations('serverApp');
   const tAuth = useTranslations('auth');
-  const tTables = useTranslations('tables');
   const tCommon = useTranslations('common');
   const tNav = useTranslations('nav');
-  const tPos = useTranslations('pos');
   const tSettings = useTranslations('settings');
   const tStaff = useTranslations('staff');
 
-  // Fall back to caller-supplied localized message for server-app errors without dotted error codes.
   const apiErrorT = (key: string): string => key;
   const api = useMemo(() => (typeof window !== 'undefined' ? createApi() : null), []);
+
   const [loading, setLoading] = useState(true);
   const [loginLoading, setLoginLoading] = useState(false);
   const [email, setEmail] = useState('');
@@ -220,47 +146,74 @@ export default function ServerStandalonePage() {
   const [pin, setPin] = useState('');
   const [pinError, setPinError] = useState('');
   const [signInMode, setSignInMode] = useState<'pin' | 'password' | null>(null);
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<ServerUser | null>(null);
   const [disabled, setDisabled] = useState(false);
   const [regional, setRegional] = useState<ServerAppInfo | null>(null);
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
-  const [tables, setTables] = useState<Table[]>([]);
+  const [tables, setTables] = useState<ServerTable[]>([]);
   const [tablesLoaded, setTablesLoaded] = useState(false);
+  const [heldOrders, setHeldOrders] = useState<HeldOrderSummary[]>([]);
   const [selectedTableId, setSelectedTableId] = useState<string>('');
   const [orderLoadedTableId, setOrderLoadedTableId] = useState<string>('');
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
-  const [draft, setDraft] = useState<DraftLine[]>([]);
-  const [orderNotes, setOrderNotes] = useState('');
+  const [draftsByTable, setDraftsByTable] = useState<Record<string, TableDraft>>({});
+  const [currentOrder, setCurrentOrder] = useState<ServerOrder | null>(null);
+
+  const [customerResults, setCustomerResults] = useState<CustomerSearchResult[]>([]);
+  const [customerSearched, setCustomerSearched] = useState(false);
+  const customerDebounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const customerAbortRef = useRef<AbortController | null>(null);
+
   const [addonModalProduct, setAddonModalProduct] = useState<Product | null>(null);
   const [addonModalQuantity, setAddonModalQuantity] = useState(1);
   const [addonModalVariant, setAddonModalVariant] = useState<ProductVariant | null>(null);
   const [editingDraftLine, setEditingDraftLine] = useState<DraftLine | null>(null);
+
   const [mobileCartOpen, setMobileCartOpen] = useState(false);
+  const [tablesDrawerOpen, setTablesDrawerOpen] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'tables' | 'menu'>('menu');
+  const [tablesViewMode, setTablesViewMode] = useState<'list' | 'plan'>('list');
+  const [tableFilter, setTableFilter] = useState<TableFilter>('all');
+  const [tileSize, setTileSize] = useState<ProductTileSize>(() => {
+    try {
+      return usePosSettingsStore.getState?.()?.productTileSize ?? 'medium';
+    } catch {
+      return 'medium';
+    }
+  });
+  const [rushPrintBillWithKot, setRushPrintBillWithKot] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof localStorage === 'undefined') return false;
+    try {
+      return localStorage.getItem(RUSH_BILL_WITH_KOT_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+
   const [moveTableModalOpen, setMoveTableModalOpen] = useState(false);
   const [credentialsOpen, setCredentialsOpen] = useState(false);
-  const [currentOrder, setCurrentOrder] = useState<Order | null>(null);
-  const [customerName, setCustomerName] = useState('');
-  const [customerPhone, setCustomerPhone] = useState('');
-  const [customerMatch, setCustomerMatch] = useState<{
-    id: string;
-    name: string;
-  } | null>(null);
-  const [customerSearched, setCustomerSearched] = useState(false);
-  const phoneDebounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const phoneAbortRef = useRef<AbortController | null>(null);
+  const [billPreviewOpen, setBillPreviewOpen] = useState(false);
+  const [managerPinAction, setManagerPinAction] = useState<ManagerPinAction | null>(null);
+  const [managerPinError, setManagerPinError] = useState('');
+  const [managerPinBusy, setManagerPinBusy] = useState(false);
+  const [confirmCancelOrder, setConfirmCancelOrder] = useState<ServerOrder | null>(null);
+  const [confirmCancelItem, setConfirmCancelItem] = useState<ServerOrderItem | null>(null);
+
+  const [splitModalState, setSplitModalState] = useState<{ bill: Bill; order: Order } | null>(null);
+  const [paymentModalBills, setPaymentModalBills] = useState<Bill[] | null>(null);
+
   const [sending, setSending] = useState(false);
-  // Synchronous re-entry guard: `sending` state updates too late to stop a second click fired before the first render.
+  const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [offlineWarning, setOfflineWarning] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string>('');
+
   const sendInFlightRef = useRef(false);
-  // Nonce and frozen target snapshot for the pending send attempt, paired with a signature of what defines it.
-  // Reused while retrying that exact same attempt so a lost create response cannot switch to append on retry.
-  const sendAttemptRef = useRef<{
-    signature: string;
-    nonce: string;
-    snapshot: SendSnapshot;
-  } | null>(null);
+  const sendAttemptsByTableRef = useRef<
+    Record<string, { signature: string; nonce: string; snapshot: SendSnapshot }>
+  >({});
   const sendSeqRef = useRef(0);
   const addonModalSendSeqRef = useRef(0);
   const editingDraftSendSeqRef = useRef(0);
@@ -270,32 +223,75 @@ export default function ServerStandalonePage() {
   const orderLoadSeqRef = useRef(0);
   const authSessionSeqRef = useRef(0);
   const activeUserIdRef = useRef<string | null>(null);
+  const knownReadyItemIdsRef = useRef<Set<number> | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
   const [autoLockMinutes, setAutoLockMinutes] = useState(0);
   const lastActivityRef = useRef(0);
-  const liveDraftRef = useRef({
-    tableId: '',
-    draft: [] as DraftLine[],
-    customerName: '',
-    customerPhone: '',
-    orderNotes: '',
-  });
-  const suspendedDraftRef = useRef<
-    | (typeof liveDraftRef.current & {
-        ownerId: string;
-        attempt: typeof sendAttemptRef.current;
-      })
-    | null
-  >(null);
+  const liveDraftsRef = useRef<Record<string, TableDraft>>({});
+  const suspendedSessionRef = useRef<{
+    ownerId: string;
+    selectedTableId: string;
+    draftsByTable: Record<string, TableDraft>;
+    attempts: Record<string, { signature: string; nonce: string; snapshot: SendSnapshot }>;
+  } | null>(null);
+
+  const userTenant = user as unknown as Tenant;
+  const canMoveTable = tenantCan(userTenant, 'tables.orders.move');
+  const canCreateOrders = tenantCan(userTenant, 'orders.create');
+  const canUpdateStatus = tenantCan(userTenant, 'orders.status.update');
+  const canCancelItems = tenantCan(userTenant, 'orders.item.cancel');
+  const canVoidItems = tenantCan(userTenant, 'orders.item.void');
+  const canUpdateOrderCustomer = tenantCan(userTenant, 'orders.customer.update');
+  const canManageTables = tenantCan(userTenant, 'tables.manage');
+  const canManageHeldOrders = tenantCan(userTenant, 'held-orders.manage');
+  const canReadBills = tenantCan(userTenant, 'bills.read');
+  const canGenerateBills = tenantCan(userTenant, 'bills.generate');
+  const canTakePayment = tenantCan(userTenant, 'payments.take');
+
+  const kdsEnabled = regional?.kds_enabled !== false;
+  const billPrintingEnabled = Boolean(regional?.bill_printing_enabled);
+  const splitChecksEnabled = Boolean(regional?.split_checks_enabled);
 
   useEffect(() => {
-    liveDraftRef.current = {
-      tableId: selectedTableId,
-      draft,
-      customerName,
-      customerPhone,
-      orderNotes,
-    };
-  }, [selectedTableId, draft, customerName, customerPhone, orderNotes]);
+    liveDraftsRef.current = draftsByTable;
+    if (user?.id) {
+      saveDraftsToStorage(user.id, draftsByTable);
+    }
+  }, [draftsByTable, user?.id]);
+
+  const currentDraft: TableDraft = useMemo(
+    () => (selectedTableId ? draftsByTable[selectedTableId] ?? emptyTableDraft() : emptyTableDraft()),
+    [draftsByTable, selectedTableId],
+  );
+
+  const heldOrdersByTable = useMemo(() => {
+    const map = new Map<string, HeldOrderSummary>();
+    for (const h of heldOrders) {
+      map.set(h.tableId, h);
+    }
+    return map;
+  }, [heldOrders]);
+
+  const totalReadyCount = useMemo(
+    () => tables.reduce((sum, tb) => sum + getReadyItemCount(getActiveOrderOfTable(tb)), 0),
+    [tables],
+  );
+
+  const updateTableDraft = useCallback(
+    (tableId: string, updater: (prev: TableDraft) => TableDraft) => {
+      if (!tableId) return;
+      setDraftsByTable((prev) => {
+        const current = prev[tableId] ?? emptyTableDraft();
+        return { ...prev, [tableId]: updater(current) };
+      });
+    },
+    [],
+  );
+
+  const cancelPendingCustomerLookup = useCallback(() => {
+    clearTimeout(customerDebounceRef.current);
+    customerAbortRef.current?.abort();
+  }, []);
 
   const loadUser = useCallback(async () => {
     if (!api || sendInFlightRef.current) return;
@@ -311,7 +307,7 @@ export default function ServerStandalonePage() {
     ) {
       return;
     }
-    const nextUser: User = res.data.user;
+    const nextUser: ServerUser = res.data.user;
     setUser((prev) => {
       if (!prev || prev.id !== nextUser.id) return prev;
       if (
@@ -327,100 +323,194 @@ export default function ServerStandalonePage() {
     });
   }, [api]);
 
-  async function loadAll(options?: { allowWhileSending?: boolean }) {
-    if (!api) return;
-    if (sendInFlightRef.current && !options?.allowWhileSending) return;
-    const session = authSessionSeqRef.current;
-    const token = localStorage.getItem(TOKEN_KEY);
-    const [categoriesRes, productsRes, tablesRes] = await Promise.all([
-      api.get('/api/categories', { params: { active: 'true' } }),
-      api.get('/api/products', { params: { active: 'true' } }),
-      api.get('/api/tables', { params: { active: 'true' } }),
-    ]);
-    if (session !== authSessionSeqRef.current || token !== localStorage.getItem(TOKEN_KEY)) return;
-    if (sendInFlightRef.current && !options?.allowWhileSending) return;
-    setCategories(categoriesRes.data.categories || []);
-    setProducts(productsRes.data.products || []);
-    const loadedTables = tablesRes.data.tables || [];
-    setTables(loadedTables);
-    setTablesLoaded(true);
-    if (!selectedTableIdRef.current && loadedTables[0]) {
-      selectedTableIdRef.current = loadedTables[0].id;
-      setSelectedTableId(loadedTables[0].id);
-    }
-  }
+  const syncReadyAlerts = useCallback(
+    (loadedTables: ServerTable[]) => {
+      const nextReadyIds = new Set<number>();
+      let newlyReadyTableName: string | null = null;
+      let newlyReadyCount = 0;
 
-  function cancelPendingCustomerLookup() {
-    clearTimeout(phoneDebounceRef.current);
-    phoneAbortRef.current?.abort();
-  }
+      for (const tb of loadedTables) {
+        const ord = getActiveOrderOfTable(tb);
+        if (!ord?.items) continue;
+        for (const item of ord.items) {
+          if (item.status === 'ready' && !item.superseded) {
+            nextReadyIds.add(item.id);
+            if (knownReadyItemIdsRef.current && !knownReadyItemIdsRef.current.has(item.id)) {
+              newlyReadyCount += 1;
+              if (!newlyReadyTableName) newlyReadyTableName = tb.name || tb.number || tb.id;
+            }
+          }
+        }
+      }
 
-  async function loadOrder(tableId: string, options?: { allowWhileSending?: boolean }) {
-    if (!api || !tableId) return;
-    if (sendInFlightRef.current && !options?.allowWhileSending) return;
-    const loadSeq = ++orderLoadSeqRef.current;
-    orderLookupFailedRef.current = false;
-    if (!options?.allowWhileSending) {
-      orderLoadedTableIdRef.current = '';
-      setOrderLoadedTableId('');
-    }
-    cancelPendingCustomerLookup();
-    try {
-      const res = await api.get('/api/orders', {
-        params: {
-          table_id: tableId,
-          type: 'dine_in',
-          status: 'pending,preparing,ready,served',
-          per_page: 1,
-        },
+      if (knownReadyItemIdsRef.current && newlyReadyCount > 0 && newlyReadyTableName) {
+        toast.success(
+          t('orderReadyToast', { table: newlyReadyTableName, count: newlyReadyCount }),
+          { icon: '🔔', duration: 5000 },
+        );
+      }
+      knownReadyItemIdsRef.current = nextReadyIds;
+    },
+    [t],
+  );
+
+  const loadTablesAndHeld = useCallback(
+    async (options?: { allowWhileSending?: boolean; signal?: AbortSignal }) => {
+      if (!api) return;
+      if (sendInFlightRef.current && !options?.allowWhileSending) return;
+      const session = authSessionSeqRef.current;
+      const token = localStorage.getItem(TOKEN_KEY);
+      const tablesPromise = api.get('/api/tables', {
+        params: { active: 'true', include_items: '1' },
+        signal: options?.signal,
       });
+      const heldPromise = canManageHeldOrders
+        ? api
+            .get('/api/held-orders', { signal: options?.signal })
+            .catch(() => ({ data: { orders: [] } }))
+        : Promise.resolve({ data: { orders: [] } });
+
+      const [tablesRes, heldRes] = await Promise.all([tablesPromise, heldPromise]);
       if (
-        (sendInFlightRef.current && !options?.allowWhileSending) ||
-        loadSeq !== orderLoadSeqRef.current ||
-        selectedTableIdRef.current !== tableId
+        options?.signal?.aborted ||
+        session !== authSessionSeqRef.current ||
+        token !== localStorage.getItem(TOKEN_KEY)
       ) {
         return;
       }
-      const order = res.data.orders?.[0] || null;
-      setCurrentOrder(order);
-      const suspended = suspendedDraftRef.current;
-      const pendingAttempt =
-        sendAttemptRef.current?.snapshot.tableId === tableId
-          ? sendAttemptRef.current.snapshot
-          : suspended?.ownerId === activeUserIdRef.current && suspended.tableId === tableId
-            ? suspended
-            : null;
-      if (pendingAttempt) {
-        setCustomerName(pendingAttempt.customerName);
-        setCustomerPhone(pendingAttempt.customerPhone);
-      } else if (order?.customer) {
-        setCustomerName(order.customer.name || '');
-        setCustomerPhone(order.customer.phone || '');
-      } else {
-        setCustomerName('');
-        setCustomerPhone('');
-      }
-      if (suspended && !sendInFlightRef.current) suspendedDraftRef.current = null;
-      setCustomerMatch(null);
-      setCustomerSearched(false);
-      orderLoadedTableIdRef.current = tableId;
-      setOrderLoadedTableId(tableId);
-    } catch (error) {
-      if (
-        !options?.allowWhileSending &&
-        !sendInFlightRef.current &&
-        loadSeq === orderLoadSeqRef.current &&
-        selectedTableIdRef.current === tableId
+      if (sendInFlightRef.current && !options?.allowWhileSending) return;
+
+      const loadedTables: ServerTable[] = tablesRes.data.tables || [];
+      setTables(loadedTables);
+      setTablesLoaded(true);
+      setHeldOrders(Array.isArray(heldRes.data?.orders) ? heldRes.data.orders : []);
+      setOfflineWarning(false);
+      setLastSyncedAt(
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      );
+      syncReadyAlerts(loadedTables);
+
+      const currentSelected = selectedTableIdRef.current;
+      if (!currentSelected && loadedTables[0]) {
+        selectedTableIdRef.current = loadedTables[0].id;
+        setSelectedTableId(loadedTables[0].id);
+      } else if (
+        currentSelected &&
+        currentSelected !== TAKEAWAY_KEY &&
+        orderLoadedTableIdRef.current === currentSelected
       ) {
+        const matched = loadedTables.find((tb) => tb.id === currentSelected);
+        if (matched) {
+          const freshOrder = getActiveOrderOfTable(matched);
+          setCurrentOrder((prev) => {
+            if (!freshOrder && !prev) return prev;
+            if (!freshOrder) return null;
+            if (
+              prev &&
+              prev.id === freshOrder.id &&
+              prev.updated_at === freshOrder.updated_at &&
+              (prev.items?.length ?? 0) === (freshOrder.items?.length ?? 0)
+            ) {
+              return prev;
+            }
+            return freshOrder;
+          });
+        }
+      }
+    },
+    [api, canManageHeldOrders, syncReadyAlerts],
+  );
+
+  const loadCatalogAndTables = useCallback(
+    async (options?: { allowWhileSending?: boolean }) => {
+      if (!api) return;
+      if (sendInFlightRef.current && !options?.allowWhileSending) return;
+      const session = authSessionSeqRef.current;
+      const token = localStorage.getItem(TOKEN_KEY);
+      const [categoriesRes, productsRes] = await Promise.all([
+        api.get('/api/categories', { params: { active: 'true' } }),
+        api.get('/api/products', { params: { active: 'true' } }),
+      ]);
+      if (session !== authSessionSeqRef.current || token !== localStorage.getItem(TOKEN_KEY)) return;
+      if (sendInFlightRef.current && !options?.allowWhileSending) return;
+      setCategories(categoriesRes.data.categories || []);
+      setProducts(productsRes.data.products || []);
+      await loadTablesAndHeld(options);
+    },
+    [api, loadTablesAndHeld],
+  );
+
+  const loadOrder = useCallback(
+    async (tableId: string, options?: { allowWhileSending?: boolean }) => {
+      if (!api || !tableId) return;
+      if (tableId === TAKEAWAY_KEY) {
+        orderLoadedTableIdRef.current = TAKEAWAY_KEY;
+        setOrderLoadedTableId(TAKEAWAY_KEY);
         setCurrentOrder(null);
+        return;
+      }
+      if (sendInFlightRef.current && !options?.allowWhileSending) return;
+      const loadSeq = ++orderLoadSeqRef.current;
+      orderLookupFailedRef.current = false;
+      if (!options?.allowWhileSending) {
         orderLoadedTableIdRef.current = '';
         setOrderLoadedTableId('');
-        orderLookupFailedRef.current = true;
       }
-      throw error;
-    }
-  }
+      cancelPendingCustomerLookup();
+      try {
+        const res = await api.get('/api/orders', {
+          params: {
+            table_id: tableId,
+            type: 'dine_in',
+            status: 'pending,preparing,ready,served',
+            per_page: 1,
+          },
+        });
+        if (
+          (sendInFlightRef.current && !options?.allowWhileSending) ||
+          loadSeq !== orderLoadSeqRef.current ||
+          selectedTableIdRef.current !== tableId
+        ) {
+          return;
+        }
+        const order: ServerOrder | null = res.data.orders?.[0] || null;
+        setCurrentOrder(order);
+        if (order?.customer) {
+          updateTableDraft(tableId, (prev) => {
+            if (prev.customerPhone || prev.customerName || prev.customerMatch) return prev;
+            return {
+              ...prev,
+              customerName: order.customer?.name || '',
+              customerPhone: order.customer?.phone || '',
+              customerMatch: order.customer
+                ? { id: String(order.customer.id), name: order.customer.name || '' }
+                : null,
+            };
+          });
+        }
+        setCustomerResults([]);
+        setCustomerSearched(false);
+        orderLoadedTableIdRef.current = tableId;
+        setOrderLoadedTableId(tableId);
+      } catch (error) {
+        if (
+          !options?.allowWhileSending &&
+          !sendInFlightRef.current &&
+          loadSeq === orderLoadSeqRef.current &&
+          selectedTableIdRef.current === tableId
+        ) {
+          setCurrentOrder(null);
+          orderLoadedTableIdRef.current = '';
+          setOrderLoadedTableId('');
+          orderLookupFailedRef.current = true;
+        }
+        throw error;
+      }
+    },
+    [api, cancelPendingCustomerLookup, updateTableDraft],
+  );
 
+  // Initial bootstrap: server info + session restore.
   useEffect(() => {
     if (!api) return;
     let cancelled = false;
@@ -431,7 +521,15 @@ export default function ServerStandalonePage() {
         return api.get('/api/auth/me');
       })
       .then((res) => {
-        if (!cancelled) setUser(res.data.user);
+        if (!cancelled && res.data?.user) {
+          const loadedUser: ServerUser = res.data.user;
+          activeUserIdRef.current = loadedUser.id;
+          const restored = loadDraftsFromStorage(loadedUser.id);
+          if (Object.keys(restored).length > 0) {
+            setDraftsByTable(restored);
+          }
+          setUser(loadedUser);
+        }
       })
       .catch((error) => {
         if (error.response?.status === 404) setDisabled(true);
@@ -484,8 +582,9 @@ export default function ServerStandalonePage() {
             cancelled ||
             session !== authSessionSeqRef.current ||
             token !== localStorage.getItem(TOKEN_KEY)
-          )
+          ) {
             return;
+          }
           const minutes = Number(response.data?.setting?.value);
           if ([0, 1, 5, 15, 30].includes(minutes)) setAutoLockMinutes(minutes);
         })
@@ -500,6 +599,56 @@ export default function ServerStandalonePage() {
     };
   }, [api, userId]);
 
+  const lockOrSwitchUser = useCallback(() => {
+    const currentId = activeUserIdRef.current;
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (currentId) {
+      suspendedSessionRef.current = {
+        ownerId: currentId,
+        selectedTableId: selectedTableIdRef.current,
+        draftsByTable: liveDraftsRef.current,
+        attempts: sendAttemptsByTableRef.current,
+      };
+    }
+    authSessionSeqRef.current += 1;
+    orderLoadSeqRef.current += 1;
+    sendSeqRef.current += 1;
+    pollAbortRef.current?.abort();
+    cancelPendingCustomerLookup();
+    localStorage.removeItem(TOKEN_KEY);
+    sendAttemptsByTableRef.current = {};
+    selectedTableIdRef.current = '';
+    orderLoadedTableIdRef.current = '';
+    activeUserIdRef.current = null;
+    knownReadyItemIdsRef.current = null;
+    setUser(null);
+    setEmail('');
+    setPassword('');
+    setDraftsByTable({});
+    setCustomerResults([]);
+    setCustomerSearched(false);
+    setSelectedTableId('');
+    setOrderLoadedTableId('');
+    setCurrentOrder(null);
+    setAddonModalProduct(null);
+    setEditingDraftLine(null);
+    setMoveTableModalOpen(false);
+    setBillPreviewOpen(false);
+    setManagerPinAction(null);
+    setSplitModalState(null);
+    setPaymentModalBills(null);
+    setMobileCartOpen(false);
+    setTablesDrawerOpen(false);
+    setAutoLockMinutes(0);
+    setPinRoster({ status: 'loading' });
+    setPinRosterAttempt((n) => n + 1);
+    if (token && api) {
+      void api
+        .post('/api/auth/logout', {}, { headers: { Authorization: `Bearer ${token}` } })
+        .catch(() => {});
+    }
+  }, [api, cancelPendingCustomerLookup]);
+
   useEffect(() => {
     if (!api || !userId || autoLockMinutes <= 0) return;
     const timeout = autoLockMinutes * 60_000;
@@ -508,42 +657,7 @@ export default function ServerStandalonePage() {
     const lock = () => {
       if (locked) return;
       locked = true;
-      const token = localStorage.getItem(TOKEN_KEY);
-      suspendedDraftRef.current = {
-        ...liveDraftRef.current,
-        ownerId: userId,
-        attempt: sendAttemptRef.current,
-      };
-      authSessionSeqRef.current += 1;
-      orderLoadSeqRef.current += 1;
-      sendSeqRef.current += 1;
-      cancelPendingCustomerLookup();
-      localStorage.removeItem(TOKEN_KEY);
-      sendAttemptRef.current = null;
-      selectedTableIdRef.current = '';
-      orderLoadedTableIdRef.current = '';
-      activeUserIdRef.current = null;
-      setUser(null);
-      setEmail('');
-      setPassword('');
-      setDraft([]);
-      setOrderNotes('');
-      setCustomerName('');
-      setCustomerPhone('');
-      setCustomerMatch(null);
-      setCustomerSearched(false);
-      setSelectedTableId('');
-      setOrderLoadedTableId('');
-      setCurrentOrder(null);
-      setAddonModalProduct(null);
-      setEditingDraftLine(null);
-      setMoveTableModalOpen(false);
-      setMobileCartOpen(false);
-      setAutoLockMinutes(0);
-      if (token)
-        void api
-          .post('/api/auth/logout', {}, { headers: { Authorization: `Bearer ${token}` } })
-          .catch(() => {});
+      lockOrSwitchUser();
     };
     const check = () => {
       const remaining = timeout - (Date.now() - lastActivityRef.current);
@@ -570,208 +684,246 @@ export default function ServerStandalonePage() {
       events.forEach((event) => window.removeEventListener(event, activity));
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [api, userId, autoLockMinutes]);
+  }, [api, userId, autoLockMinutes, lockOrSwitchUser]);
 
+  // Load catalog + tables once per login session (NOT on every table switch!).
   useEffect(() => {
     if (!userId || !api) return;
-    let cancelled = false;
-    Promise.all([
-      api.get('/api/categories', { params: { active: 'true' } }),
-      api.get('/api/products', { params: { active: 'true' } }),
-      api.get('/api/tables', { params: { active: 'true' } }),
-    ])
-      .then(([categoriesRes, productsRes, tablesRes]) => {
-        if (cancelled || sendInFlightRef.current) return;
-        setCategories(categoriesRes.data.categories || []);
-        setProducts(productsRes.data.products || []);
-        const loadedTables = tablesRes.data.tables || [];
-        setTables(loadedTables);
-        setTablesLoaded(true);
-        if (!selectedTableIdRef.current && loadedTables[0]) {
-          selectedTableIdRef.current = loadedTables[0].id;
-          setSelectedTableId(loadedTables[0].id);
-        }
-      })
-      .catch(() => toast.error(t('couldNotLoadData')));
-    return () => {
-      cancelled = true;
-    };
-  }, [api, selectedTableId, userId, t]);
+    loadCatalogAndTables().catch(() => toast.error(t('couldNotLoadData')));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, userId]);
 
+  // Smart background polling for table & kitchen readiness updates.
+  useEffect(() => {
+    if (!userId || !api) return;
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (sendInFlightRef.current) return;
+      pollAbortRef.current?.abort();
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
+      loadTablesAndHeld({ signal: controller.signal }).catch(() => {
+        if (!controller.signal.aborted) setOfflineWarning(true);
+      });
+    }, POLL_INTERVAL_MS);
+    return () => {
+      clearInterval(interval);
+      pollAbortRef.current?.abort();
+    };
+  }, [api, loadTablesAndHeld, userId]);
+
+  // Load active order when selected table changes.
   useEffect(() => {
     if (!selectedTableId || !userId || !api) return;
-    let cancelled = false;
-    const loadSeq = ++orderLoadSeqRef.current;
-    const targetTableId = selectedTableId;
-    orderLookupFailedRef.current = false;
-    orderLoadedTableIdRef.current = '';
-    cancelPendingCustomerLookup();
-    api
-      .get('/api/orders', {
-        params: {
-          table_id: targetTableId,
-          type: 'dine_in',
-          status: 'pending,preparing,ready,served',
-          per_page: 1,
-        },
-      })
-      .then((res) => {
-        if (
-          cancelled ||
-          sendInFlightRef.current ||
-          loadSeq !== orderLoadSeqRef.current ||
-          selectedTableIdRef.current !== targetTableId
-        ) {
-          return;
-        }
-        const order = res.data.orders?.[0] || null;
-        setCurrentOrder(order);
-        const suspended = suspendedDraftRef.current;
-        const pendingAttempt =
-          sendAttemptRef.current?.snapshot.tableId === targetTableId
-            ? sendAttemptRef.current.snapshot
-            : suspended?.ownerId === activeUserIdRef.current && suspended.tableId === targetTableId
-              ? suspended
-              : null;
-        if (pendingAttempt) {
-          setCustomerName(pendingAttempt.customerName);
-          setCustomerPhone(pendingAttempt.customerPhone);
-        } else if (order?.customer) {
-          setCustomerName(order.customer.name || '');
-          setCustomerPhone(order.customer.phone || '');
-        } else {
-          setCustomerName('');
-          setCustomerPhone('');
-        }
-        if (suspended && !sendInFlightRef.current) suspendedDraftRef.current = null;
-        setCustomerMatch(null);
-        setCustomerSearched(false);
-        orderLoadedTableIdRef.current = targetTableId;
-        setOrderLoadedTableId(targetTableId);
-      })
-      .catch(() => {
-        if (
-          !cancelled &&
-          !sendInFlightRef.current &&
-          loadSeq === orderLoadSeqRef.current &&
-          selectedTableIdRef.current === targetTableId
-        ) {
-          setCurrentOrder(null);
-          orderLoadedTableIdRef.current = '';
-          setOrderLoadedTableId('');
-          orderLookupFailedRef.current = true;
-        }
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [api, selectedTableId, userId]);
+    loadOrder(selectedTableId).catch(() => {});
+  }, [api, loadOrder, selectedTableId, userId]);
 
   useEffect(() => {
     if (!userId || !api) return;
     const onFocus = () => {
       loadUser().catch(() => {});
+      if (!sendInFlightRef.current) {
+        loadTablesAndHeld().catch(() => {});
+      }
     };
     window.addEventListener('focus', onFocus);
     return () => {
       window.removeEventListener('focus', onFocus);
     };
-  }, [api, loadUser, userId]);
+  }, [api, loadTablesAndHeld, loadUser, userId]);
 
   useEffect(() => {
     return () => {
-      clearTimeout(phoneDebounceRef.current);
-      phoneAbortRef.current?.abort();
+      clearTimeout(customerDebounceRef.current);
+      customerAbortRef.current?.abort();
     };
   }, []);
 
-  function searchCustomerByPhone(rawPhone: string) {
+  function runCustomerSearch(rawQuery: string) {
     if (sendInFlightRef.current) return;
-    clearTimeout(phoneDebounceRef.current);
-    phoneAbortRef.current?.abort();
-    const digits = rawPhone.replace(/\D/g, '');
-    if (digits.length < 3) {
-      setCustomerMatch(null);
+    clearTimeout(customerDebounceRef.current);
+    customerAbortRef.current?.abort();
+    const trimmed = rawQuery.trim();
+    if (trimmed.length < 2) {
+      setCustomerResults([]);
       setCustomerSearched(false);
       return;
     }
-    phoneDebounceRef.current = setTimeout(async () => {
+    customerDebounceRef.current = setTimeout(async () => {
       if (!api || sendInFlightRef.current) return;
       const controller = new AbortController();
-      phoneAbortRef.current = controller;
+      customerAbortRef.current = controller;
       try {
-        const parsed = regional?.country ? parsePhone(rawPhone, regional.country) : null;
-        const lookupPhone = parsed ? parsed.e164 : rawPhone;
-        const { data } = await api.get('/api/crm/lookup', {
-          params: { phone: lookupPhone },
+        const { data } = await api.get('/api/customers-search', {
+          params: { q: trimmed },
           signal: controller.signal,
         });
         if (controller.signal.aborted || sendInFlightRef.current) return;
-        if (data.found && data.customer) {
-          setCustomerMatch({ id: data.customer.id, name: data.customer.name });
-          setCustomerName(data.customer.name || '');
-        } else {
-          setCustomerMatch(null);
-        }
+        const results: CustomerSearchResult[] = Array.isArray(data)
+          ? data
+          : Array.isArray(data?.customers)
+            ? data.customers
+            : [];
+        setCustomerResults(results);
         setCustomerSearched(true);
       } catch {
         if (controller.signal.aborted || sendInFlightRef.current) return;
-        setCustomerMatch(null);
+        setCustomerResults([]);
         setCustomerSearched(true);
       }
-    }, 300);
+    }, 280);
   }
 
   function handleCustomerPhoneChange(value: string) {
-    if (sendInFlightRef.current) return;
-    setCustomerPhone(value);
-    setCustomerMatch(null);
-    setCustomerSearched(false);
-    setCustomerName('');
-    searchCustomerByPhone(value);
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      customerPhone: value,
+      customerMatch: null,
+    }));
+    runCustomerSearch(value);
   }
 
   function handleCustomerNameChange(value: string) {
-    if (sendInFlightRef.current || customerMatch) return;
-    setCustomerName(value);
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      customerName: value,
+      customerMatch: null,
+    }));
+    runCustomerSearch(value);
+  }
+
+  async function handleSelectCustomer(customer: CustomerSearchResult) {
+    if (!selectedTableId) return;
+    setCustomerResults([]);
+    setCustomerSearched(false);
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      customerName: customer.name || '',
+      customerPhone: customer.phone || '',
+      customerMatch: { id: String(customer.id), name: customer.name || '' },
+    }));
+    if (currentOrder && canUpdateOrderCustomer && api) {
+      setBusyActionId('link-customer');
+      try {
+        const { data } = await api.patch(`/api/orders/${currentOrder.id}/customer`, {
+          customer_id: customer.id,
+        });
+        if (data?.order) setCurrentOrder(data.order);
+        toast.success(t('customerLinked'));
+      } catch (error) {
+        toastApiError(error, t('actionFailed'), apiErrorT);
+      } finally {
+        setBusyActionId(null);
+      }
+    }
+  }
+
+  async function handleClearCustomer() {
+    if (!selectedTableId) return;
+    setCustomerResults([]);
+    setCustomerSearched(false);
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      customerName: '',
+      customerPhone: '',
+      customerMatch: null,
+    }));
+    if (currentOrder && canUpdateOrderCustomer && api) {
+      setBusyActionId('link-customer');
+      try {
+        const { data } = await api.patch(`/api/orders/${currentOrder.id}/customer`, {
+          customer_id: null,
+        });
+        if (data?.order) setCurrentOrder(data.order);
+        toast.success(t('customerUnlinked'));
+      } catch (error) {
+        toastApiError(error, t('actionFailed'), apiErrorT);
+      } finally {
+        setBusyActionId(null);
+      }
+    }
   }
 
   function handleOrderNotesChange(value: string) {
-    if (sendInFlightRef.current) return;
-    setOrderNotes(value.slice(0, 200));
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      orderNotes: value.slice(0, 200),
+    }));
+  }
+
+  function handleAppendQuickNote(note: string) {
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => {
+      const existing = prev.orderNotes.trim();
+      const next = existing ? `${existing} · ${note}` : note;
+      return { ...prev, orderNotes: next.slice(0, 200) };
+    });
   }
 
   function selectTable(tableId: string) {
     if (sendInFlightRef.current) return;
+    setTablesDrawerOpen(false);
+    setMobileTab('menu');
     if (tableId === selectedTableIdRef.current) {
-      if (orderLookupFailedRef.current) {
+      if (orderLookupFailedRef.current && tableId !== TAKEAWAY_KEY) {
         loadOrder(tableId).catch(() => toast.error(t('couldNotLoadData')));
       }
       return;
     }
     selectedTableIdRef.current = tableId;
     setMoveTableModalOpen(false);
+    setBillPreviewOpen(false);
     orderLookupFailedRef.current = false;
-    orderLoadedTableIdRef.current = '';
-    setOrderLoadedTableId('');
+    orderLoadedTableIdRef.current = tableId === TAKEAWAY_KEY ? TAKEAWAY_KEY : '';
+    setOrderLoadedTableId(tableId === TAKEAWAY_KEY ? TAKEAWAY_KEY : '');
     orderLoadSeqRef.current += 1;
     cancelPendingCustomerLookup();
-    setCurrentOrder(null);
-    const pendingAttempt =
-      sendAttemptRef.current?.snapshot.tableId === tableId ? sendAttemptRef.current.snapshot : null;
-    setCustomerName(pendingAttempt?.customerName ?? '');
-    setCustomerPhone(pendingAttempt?.customerPhone ?? '');
-    setCustomerMatch(null);
+    setCustomerResults([]);
     setCustomerSearched(false);
+    setCurrentOrder(null);
     setSelectedTableId(tableId);
   }
 
   function handleRefresh() {
     if (sendInFlightRef.current) return;
     const tableId = selectedTableIdRef.current;
-    Promise.all([loadUser(), loadAll(), tableId ? loadOrder(tableId) : Promise.resolve()]).catch(
-      () => toast.error(t('refreshFailed')),
-    );
+    Promise.all([
+      loadUser(),
+      loadCatalogAndTables(),
+      tableId && tableId !== TAKEAWAY_KEY ? loadOrder(tableId) : Promise.resolve(),
+    ])
+      .then(() => toast.success(t('refreshed')))
+      .catch(() => toast.error(t('refreshFailed')));
+  }
+
+  function handleToggleRushPrintBillWithKot() {
+    setRushPrintBillWithKot((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(RUSH_BILL_WITH_KOT_KEY, next ? 'true' : 'false');
+      } catch {
+        // Ignore storage errors on restricted browsers.
+      }
+      toast(next ? t('rushBillPrintOnToast') : t('rushBillPrintOffToast'), {
+        icon: next ? '⚡' : '🧾',
+        duration: 3000,
+      });
+      return next;
+    });
+  }
+
+  function handleCycleTileSize() {
+    const order: ProductTileSize[] = ['small', 'medium', 'large'];
+    const next = order[(order.indexOf(tileSize) + 1) % order.length];
+    setTileSize(next);
+    try {
+      usePosSettingsStore.getState?.()?.setProductTileSize?.(next);
+    } catch {
+      // Ignore if store unavailable.
+    }
   }
 
   function openAddonModal(
@@ -792,34 +944,37 @@ export default function ServerStandalonePage() {
     setEditingDraftLine(line);
   }
 
-  function applyAuthenticatedSession(accessToken: string, loggedInUser: User) {
+  function applyAuthenticatedSession(accessToken: string, loggedInUser: ServerUser) {
     authSessionSeqRef.current += 1;
     localStorage.setItem(TOKEN_KEY, accessToken);
-    const suspended = suspendedDraftRef.current;
+    const suspended = suspendedSessionRef.current;
     if (suspended && suspended.ownerId === loggedInUser.id) {
-      selectedTableIdRef.current = suspended.tableId;
-      setSelectedTableId(suspended.tableId);
-      setDraft(suspended.draft);
-      setCustomerName(suspended.customerName);
-      setCustomerPhone(suspended.customerPhone);
-      setOrderNotes(suspended.orderNotes);
-      sendAttemptRef.current = suspended.attempt;
-    } else if (suspended) {
-      const hadDraft =
-        suspended.draft.length > 0 ||
-        Boolean(suspended.attempt) ||
-        Boolean(suspended.orderNotes.trim()) ||
-        Boolean(suspended.customerName.trim()) ||
-        Boolean(suspended.customerPhone.trim());
-      suspendedDraftRef.current = null;
-      if (hadDraft) {
-        toast(t('draftDiscardedOnUserChange'));
+      selectedTableIdRef.current = suspended.selectedTableId;
+      setSelectedTableId(suspended.selectedTableId);
+      setDraftsByTable(suspended.draftsByTable);
+      sendAttemptsByTableRef.current = suspended.attempts;
+      suspendedSessionRef.current = null;
+    } else {
+      if (suspended) {
+        const hadDraft = Object.values(suspended.draftsByTable).some(
+          (d) =>
+            d.lines.length > 0 ||
+            Boolean(d.orderNotes.trim()) ||
+            Boolean(d.customerName.trim()) ||
+            Boolean(d.customerPhone.trim()),
+        );
+        suspendedSessionRef.current = null;
+        if (hadDraft) toast(t('draftDiscardedOnUserChange'));
       }
+      const restored = loadDraftsFromStorage(loggedInUser.id);
+      setDraftsByTable(restored);
+      sendAttemptsByTableRef.current = {};
     }
     setSelectedPinUser(null);
     setPin('');
     setPinError('');
     activeUserIdRef.current = loggedInUser.id;
+    knownReadyItemIdsRef.current = null;
     setPinRoster({ status: 'loading' });
     setUser(loggedInUser);
   }
@@ -894,11 +1049,20 @@ export default function ServerStandalonePage() {
   }
 
   async function logout() {
+    const currentId = activeUserIdRef.current;
     authSessionSeqRef.current += 1;
+    pollAbortRef.current?.abort();
     try {
       await api?.post('/api/auth/logout');
     } catch {}
     localStorage.removeItem(TOKEN_KEY);
+    if (currentId) clearDraftsStorage(currentId);
+    suspendedSessionRef.current = null;
+    sendAttemptsByTableRef.current = {};
+    knownReadyItemIdsRef.current = null;
+    setDraftsByTable({});
+    setCurrentOrder(null);
+    setSelectedTableId('');
     setUser(null);
   }
 
@@ -909,31 +1073,32 @@ export default function ServerStandalonePage() {
     specialInstructions: string,
     variant: ProductVariant | null = null,
   ) {
-    if (sendInFlightRef.current) return;
-    setDraft((lines) => {
+    if (sendInFlightRef.current || !selectedTableId) return;
+    const tableId = selectedTableId;
+    updateTableDraft(tableId, (prev) => {
       const lineId = generateCartItemId(
         product.id,
         variant?.id ?? null,
         addons,
         specialInstructions,
       );
-      const existing = lines.find((line) => line.id === lineId);
-      if (existing) {
-        return lines.map((line) =>
-          line.id === lineId ? { ...line, quantity: line.quantity + quantity } : line,
-        );
-      }
-      return [
-        ...lines,
-        {
-          id: lineId,
-          product,
-          quantity,
-          addons,
-          special_instructions: specialInstructions,
-          variant,
-        },
-      ];
+      const existing = prev.lines.find((line) => line.id === lineId);
+      const lines = existing
+        ? prev.lines.map((line) =>
+            line.id === lineId ? { ...line, quantity: line.quantity + quantity } : line,
+          )
+        : [
+            ...prev.lines,
+            {
+              id: lineId,
+              product,
+              quantity,
+              addons,
+              special_instructions: specialInstructions,
+              variant,
+            },
+          ];
+      return { ...prev, lines };
     });
   }
 
@@ -944,11 +1109,10 @@ export default function ServerStandalonePage() {
     specialInstructions: string,
     variant: ProductVariant | null = null,
   ) {
-    if (sendInFlightRef.current) return;
-    setDraft((lines) => {
-      const target = lines.find((line) => line.id === lineId);
-      if (!target) return lines;
-
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => {
+      const target = prev.lines.find((line) => line.id === lineId);
+      if (!target) return prev;
       const newId = generateCartItemId(
         target.product.id,
         (variant ?? target.variant)?.id ?? null,
@@ -956,63 +1120,108 @@ export default function ServerStandalonePage() {
         specialInstructions,
       );
       if (newId === lineId) {
-        return lines.map((line) =>
+        return {
+          ...prev,
+          lines: prev.lines.map((line) =>
+            line.id === lineId
+              ? {
+                  ...line,
+                  quantity,
+                  addons,
+                  special_instructions: specialInstructions,
+                  variant: variant ?? target.variant ?? null,
+                }
+              : line,
+          ),
+        };
+      }
+      const collision = prev.lines.find((line) => line.id === newId && line.id !== lineId);
+      if (collision) {
+        return {
+          ...prev,
+          lines: prev.lines
+            .filter((line) => line.id !== lineId)
+            .map((line) =>
+              line.id === newId ? { ...line, quantity: line.quantity + quantity } : line,
+            ),
+        };
+      }
+      return {
+        ...prev,
+        lines: prev.lines.map((line) =>
           line.id === lineId
             ? {
                 ...line,
+                id: newId,
                 quantity,
                 addons,
                 special_instructions: specialInstructions,
                 variant: variant ?? target.variant ?? null,
               }
             : line,
-        );
-      }
-
-      // The edit produced a config that matches another existing line — merge into it.
-      const collision = lines.find((line) => line.id === newId && line.id !== lineId);
-      if (collision) {
-        return lines
-          .filter((line) => line.id !== lineId)
-          .map((line) =>
-            line.id === newId ? { ...line, quantity: line.quantity + quantity } : line,
-          );
-      }
-      return lines.map((line) =>
-        line.id === lineId
-          ? {
-              ...line,
-              id: newId,
-              quantity,
-              addons,
-              special_instructions: specialInstructions,
-              variant: variant ?? target.variant ?? null,
-            }
-          : line,
-      );
+        ),
+      };
     });
   }
 
   function removeDraftLine(lineId: string) {
-    if (sendInFlightRef.current) return;
-    setDraft((lines) => lines.filter((line) => line.id !== lineId));
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      lines: prev.lines.filter((line) => line.id !== lineId),
+    }));
   }
 
   function changeQty(lineId: string, delta: number) {
-    if (sendInFlightRef.current) return;
-    setDraft((lines) =>
-      lines
+    if (sendInFlightRef.current || !selectedTableId) return;
+    updateTableDraft(selectedTableId, (prev) => ({
+      ...prev,
+      lines: prev.lines
         .map((line) => (line.id === lineId ? { ...line, quantity: line.quantity + delta } : line))
         .filter((line) => line.quantity > 0),
-    );
+    }));
+  }
+
+  function handleRepeatOrderItem(item: ServerOrderItem) {
+    const product = products.find((p) => String(p.id) === String(item.product_id));
+    if (!product) {
+      toast.error(t('productUnavailable'));
+      return;
+    }
+    const parsedVar = parseVariantSelectionName(item.variant_selection);
+    const variantId = item.variant_id || parsedVar?.id;
+    const variant =
+      (variantId
+        ? product.variants?.find((v) => String(v.id) === String(variantId))
+        : undefined) ??
+      (parsedVar?.name
+        ? product.variants?.find((v) => v.name === parsedVar.name)
+        : undefined) ??
+      null;
+
+    const allAddons: Addon[] = (product.addon_groups || []).flatMap((g) => g.addons || []);
+    const matchedAddons: Addon[] = [];
+    for (const rawAddon of item.addons || []) {
+      const aid = rawAddon.addon_id ?? rawAddon.id;
+      const found =
+        (aid != null ? allAddons.find((a) => String(a.id) === String(aid)) : undefined) ||
+        (rawAddon.name ? allAddons.find((a) => a.name === rawAddon.name) : undefined);
+      if (found) {
+        matchedAddons.push({ ...found, quantity: rawAddon.quantity || 1 });
+      }
+    }
+    addDraftLine(product, 1, matchedAddons, item.special_instructions || '', variant);
+    toast.success(t('itemRepeated', { name: product.name }));
   }
 
   async function ensureCustomer(
     submittedName: string,
     submittedPhone: string,
+    matchedId: string | null,
     token: string,
     isCurrent: () => boolean,
   ): Promise<string | null> {
+    if (matchedId) return matchedId;
     if (!api) return null;
     const name = submittedName.trim();
     const rawPhone = submittedPhone.trim();
@@ -1036,17 +1245,13 @@ export default function ServerStandalonePage() {
     const fallbackName = name || t('guestFallbackName', { last4: rawPhone.slice(-4) });
     const res = await api.post(
       '/api/customers',
-      {
-        name: fallbackName,
-        phone: normalizedPhone || undefined,
-      },
+      { name: fallbackName, phone: normalizedPhone || undefined },
       { headers: { Authorization: `Bearer ${token}` } },
     );
     if (!isCurrent()) throw new Error('Session changed');
     return res.data.customer?.id || null;
   }
 
-  // Stays quiet on 400 (no hardware printer configured) so tableside devices never open window.print().
   async function printKotForOrder(
     orderId: number,
     orderForPrint: Record<string, unknown>,
@@ -1057,10 +1262,7 @@ export default function ServerStandalonePage() {
     try {
       await api.post(
         '/api/printers/print-kot',
-        {
-          orderId,
-          items: orderForPrint.items,
-        },
+        { orderId, items: orderForPrint.items },
         { headers: { Authorization: `Bearer ${token}` } },
       );
     } catch (printError: unknown) {
@@ -1074,10 +1276,9 @@ export default function ServerStandalonePage() {
     }
   }
 
-  // Stays quiet on 400 (no hardware printer configured) and 403 (owner hasn't enabled server bill printing).
-  async function printOrderSlip(
+  // Stays quiet on 400 (no printer configured) and 403 (bill printing disabled in Settings).
+  async function printOrderSlipForRush(
     orderId: number,
-    _orderForPrint: Record<string, unknown>,
     token: string,
     isCurrent: () => boolean,
   ) {
@@ -1099,12 +1300,316 @@ export default function ServerStandalonePage() {
     }
   }
 
+  async function handlePrintBillOnDemand() {
+    if (!api || !currentOrder || busyActionId) return;
+    setBusyActionId('print-bill');
+    try {
+      await api.post('/api/printers/print-bill', { orderId: currentOrder.id });
+      toast.success(t('billSentToPrinter'));
+    } catch (error) {
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      if (status === 403) {
+        toast.error(t('billPrintingDisabled'));
+      } else {
+        toastApiError(error, t('billPrintFailed'), apiErrorT);
+      }
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleServeItem(item: ServerOrderItem) {
+    if (!api || !currentOrder || busyActionId) return;
+    setBusyActionId(`serve-${item.id}`);
+    try {
+      const { data } = await api.patch(`/api/orders/${currentOrder.id}/items/${item.id}/serve`);
+      if (data?.order) {
+        if (['completed', 'cancelled'].includes(data.order.status)) {
+          setCurrentOrder(null);
+        } else {
+          setCurrentOrder(data.order);
+        }
+      }
+      toast.success(t('itemMarkedServed'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleServeAllReady() {
+    if (!api || !currentOrder || busyActionId) return;
+    setBusyActionId('serve-all');
+    try {
+      const { data } = await api.patch(`/api/orders/${currentOrder.id}/status`, {
+        status: 'served',
+        mark_ready_items_served: true,
+      });
+      if (data?.order) {
+        if (['completed', 'cancelled'].includes(data.order.status)) {
+          setCurrentOrder(null);
+        } else {
+          setCurrentOrder(data.order);
+        }
+      }
+      toast.success(t('allReadyMarkedServed'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleCancelPendingItemConfirmed() {
+    if (!api || !currentOrder || !confirmCancelItem) return;
+    const targetItem = confirmCancelItem;
+    setConfirmCancelItem(null);
+    setBusyActionId(`cancel-${targetItem.id}`);
+    try {
+      const { data } = await api.patch(
+        `/api/orders/${currentOrder.id}/items/${targetItem.id}/cancel`,
+        { reason: '' },
+      );
+      if (data?.order) {
+        if (data.order.status === 'cancelled') setCurrentOrder(null);
+        else setCurrentOrder(data.order);
+      }
+      toast.success(t('itemCancelled'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleManagerPinConfirm({ pin: overridePin, reason }: { pin: string; reason: string }) {
+    if (!api || !managerPinAction) return;
+    setManagerPinError('');
+    setManagerPinBusy(true);
+    try {
+      if (managerPinAction.kind === 'void_item') {
+        const { data } = await api.patch(
+          `/api/orders/${managerPinAction.orderId}/items/${managerPinAction.itemId}/cancel`,
+          { override_pin: overridePin, reason },
+        );
+        if (data?.order) {
+          if (data.order.status === 'cancelled') setCurrentOrder(null);
+          else setCurrentOrder(data.order);
+        }
+        toast.success(t('itemVoided'));
+      } else {
+        await api.patch(`/api/orders/${managerPinAction.orderId}/status`, {
+          status: 'cancelled',
+          override_pin: overridePin,
+          reason,
+        });
+        setCurrentOrder(null);
+        toast.success(t('orderCancelled'));
+      }
+      setManagerPinAction(null);
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      const msg = axios.isAxiosError(error)
+        ? (error.response?.data as { error?: string } | undefined)?.error
+        : undefined;
+      setManagerPinError(msg || t('actionFailed'));
+    } finally {
+      setManagerPinBusy(false);
+    }
+  }
+
+  async function handleCancelOrderConfirmed() {
+    if (!api || !confirmCancelOrder) return;
+    const ord = confirmCancelOrder;
+    setConfirmCancelOrder(null);
+    setBusyActionId('cancel-order');
+    try {
+      await api.patch(`/api/orders/${ord.id}/status`, { status: 'cancelled' });
+      setCurrentOrder(null);
+      toast.success(t('orderCancelled'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      if (status === 400 || status === 403) {
+        setManagerPinError('');
+        setManagerPinAction({
+          kind: 'cancel_order',
+          orderId: ord.id,
+          orderNumber: ord.order_number,
+        });
+      } else {
+        toastApiError(error, t('actionFailed'), apiErrorT);
+      }
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleConvertToTakeaway() {
+    if (!api || !currentOrder || busyActionId) return;
+    setBusyActionId('convert-takeaway');
+    try {
+      await api.patch(`/api/orders/${currentOrder.id}/convert-to-takeaway`);
+      toast.success(t('convertedToTakeaway'));
+      setCurrentOrder(null);
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleMarkTableAvailable(tableId: string) {
+    if (!api || busyActionId) return;
+    setBusyActionId(`avail-${tableId}`);
+    try {
+      await api.patch(`/api/tables/${tableId}/status`, { status: 'available' });
+      toast.success(t('tableMarkedAvailable'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleHoldDraft() {
+    if (!api || !selectedTableId || selectedTableId === TAKEAWAY_KEY || currentDraft.lines.length === 0) {
+      return;
+    }
+    setBusyActionId('hold');
+    try {
+      await api.post('/api/held-orders', {
+        tableId: selectedTableId,
+        items: currentDraft.lines,
+        customerId: currentDraft.customerMatch?.id ?? null,
+        guestCount: currentDraft.guestCount,
+        orderNotes: currentDraft.orderNotes,
+      });
+      updateTableDraft(selectedTableId, () => emptyTableDraft());
+      toast.success(t('tableHeldSuccess'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleResumeHeld() {
+    if (!api || !selectedTableId) return;
+    const held = heldOrdersByTable.get(selectedTableId);
+    if (!held) return;
+    setBusyActionId('resume-held');
+    try {
+      await api.delete(`/api/held-orders/${encodeURIComponent(selectedTableId)}`, {
+        params: { heldOrderId: held.id },
+      });
+      updateTableDraft(selectedTableId, (prev) => ({
+        ...prev,
+        lines: held.items || [],
+        orderNotes: held.orderNotes || '',
+        guestCount: held.guestCount || 1,
+        heldOrderId: null,
+      }));
+      toast.success(t('heldResumed'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleDiscardHeld() {
+    if (!api || !selectedTableId) return;
+    const held = heldOrdersByTable.get(selectedTableId);
+    if (!held) return;
+    setBusyActionId('discard-held');
+    try {
+      await api.delete(`/api/held-orders/${encodeURIComponent(selectedTableId)}`, {
+        params: { heldOrderId: held.id },
+      });
+      toast.success(t('heldDiscarded'));
+      await loadTablesAndHeld({ allowWhileSending: true }).catch(() => {});
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function ensureOrderBills(orderId: number): Promise<{ primary: Bill; all: Bill[] } | null> {
+    if (!api) return null;
+    try {
+      const { data } = await api.get(`/api/bills/order/${orderId}`);
+      if (data?.bill) {
+        const orderBills: Bill[] = Array.isArray(data.bill.order?.bills) && data.bill.order.bills.length > 0
+          ? data.bill.order.bills
+          : [data.bill];
+        return { primary: data.bill, all: orderBills };
+      }
+    } catch (error) {
+      const status = axios.isAxiosError(error) ? error.response?.status : undefined;
+      if (status !== 404) {
+        toastApiError(error, t('actionFailed'), apiErrorT);
+        return null;
+      }
+    }
+    try {
+      const { data } = await api.post('/api/bills/generate', { order_id: orderId });
+      if (data?.bill) {
+        const refreshed = await api.get(`/api/bills/${data.bill.id}`).catch(() => ({ data }));
+        const fullBill: Bill = refreshed.data?.bill ?? data.bill;
+        return { primary: fullBill, all: [fullBill] };
+      }
+    } catch (error) {
+      toastApiError(error, t('actionFailed'), apiErrorT);
+    }
+    return null;
+  }
+
+  async function handleOpenSplitCheck() {
+    if (!currentOrder || busyActionId) return;
+    setBusyActionId('split-check');
+    try {
+      const result = await ensureOrderBills(currentOrder.id);
+      if (!result) return;
+      const targetBill =
+        result.all.find((b) => b.payment_status !== 'paid' && Number(b.balance ?? b.total) > 0) ||
+        result.primary;
+      const orderForSplit = (result.primary as unknown as { order?: Order }).order ||
+        (currentOrder as unknown as Order);
+      setSplitModalState({ bill: targetBill, order: orderForSplit });
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
+  async function handleOpenPayment() {
+    if (!currentOrder || busyActionId) return;
+    setBusyActionId('open-payment');
+    try {
+      const result = await ensureOrderBills(currentOrder.id);
+      if (!result) return;
+      setPaymentModalBills(result.all);
+    } finally {
+      setBusyActionId(null);
+    }
+  }
+
   async function sendDraft() {
+    const isTakeaway = selectedTableId === TAKEAWAY_KEY;
     if (
       !api ||
       !selectedTableId ||
-      orderLoadedTableIdRef.current !== selectedTableId ||
-      draft.length === 0 ||
+      (!isTakeaway && orderLoadedTableIdRef.current !== selectedTableId) ||
+      currentDraft.lines.length === 0 ||
       sendInFlightRef.current
     ) {
       return;
@@ -1116,58 +1621,73 @@ export default function ServerStandalonePage() {
     const isCurrent = () =>
       authSessionSeqRef.current === requestSession &&
       localStorage.getItem(TOKEN_KEY) === requestToken;
-    const snapshotTable = tables.find((table) => table.id === selectedTableId) || null;
+
+    const snapshotTable = isTakeaway
+      ? null
+      : tables.find((table) => table.id === selectedTableId) || null;
     const candidateSnapshot: SendSnapshot = {
       tableId: selectedTableId,
       tableName: snapshotTable ? snapshotTable.name || snapshotTable.number : undefined,
-      orderId: currentOrder?.id ?? null,
-      orderCustomer: currentOrder?.customer ?? null,
+      isTakeaway,
+      orderId: isTakeaway ? null : (currentOrder?.id ?? null),
+      orderCustomer: isTakeaway ? null : (currentOrder?.customer ?? null),
       existingItemIds: new Set((currentOrder?.items || []).map((item) => item.id)),
-      draftLines: draft.map((line) => ({
+      draftLines: currentDraft.lines.map((line) => ({
         ...line,
         addons: line.addons.map((addon) => ({ ...addon })),
       })),
-      customerName: customerName.trim(),
-      customerPhone: customerPhone.trim(),
-      orderNotes,
+      customerId: currentDraft.customerMatch?.id ?? null,
+      customerName: currentDraft.customerName.trim(),
+      customerPhone: currentDraft.customerPhone.trim(),
+      orderNotes: currentDraft.orderNotes,
+      guestCount: currentDraft.guestCount || 1,
+      heldOrderId: currentDraft.heldOrderId,
+      printBillWithKot: billPrintingEnabled && rushPrintBillWithKot,
     };
-    // Nonce first via the LAN-safe helper: anything thrown after the
-    // sending flag is set sticks the UI on Sending... forever.
+
     const signature = sendAttemptSignature(
       candidateSnapshot.tableId,
       candidateSnapshot.draftLines,
       candidateSnapshot.customerName,
       candidateSnapshot.customerPhone,
       candidateSnapshot.orderNotes,
+      candidateSnapshot.guestCount,
     );
-    if (sendAttemptRef.current?.signature !== signature) {
-      sendAttemptRef.current = {
+    const existingAttempt = sendAttemptsByTableRef.current[candidateSnapshot.tableId];
+    if (!existingAttempt || existingAttempt.signature !== signature) {
+      sendAttemptsByTableRef.current[candidateSnapshot.tableId] = {
         signature,
         nonce: createPaymentIdempotencyKey(),
         snapshot: candidateSnapshot,
       };
     }
-    const { nonce, snapshot } = sendAttemptRef.current;
+    const { nonce, snapshot } = sendAttemptsByTableRef.current[candidateSnapshot.tableId];
     const requestTableId = snapshot.requestTableId ?? snapshot.tableId;
     const idempotencyKey = `server-app-${requestTableId}-${nonce}`;
+
     sendSeqRef.current += 1;
     orderLoadSeqRef.current += 1;
     cancelPendingCustomerLookup();
     sendInFlightRef.current = true;
     setSending(true);
     try {
-      const customerId = await ensureCustomer(
-        snapshot.customerName,
-        snapshot.customerPhone,
-        requestToken,
-        isCurrent,
-      );
+      const customerId = snapshot.orderId
+        ? null
+        : await ensureCustomer(
+            snapshot.customerName,
+            snapshot.customerPhone,
+            snapshot.customerId,
+            requestToken,
+            isCurrent,
+          );
       if (!isCurrent()) return;
+
       const items = snapshot.draftLines.map((line) => cartItemToOrderItem(line));
       const specialInstructions = snapshot.orderNotes.trim() || undefined;
       let orderId: number;
       let rawOrder: Record<string, unknown>;
-      let newItems: OrderItem[];
+      let newItems: ServerOrderItem[];
+
       if (snapshot.orderId) {
         const { data } = await api.post(
           `/api/orders/${snapshot.orderId}/items`,
@@ -1178,20 +1698,20 @@ export default function ServerStandalonePage() {
         );
         orderId = data.order.id;
         rawOrder = data.order;
-        // Print only what this call added — omitting items reprints every pending item on the order.
         newItems =
           Array.isArray(data.added_items) && data.added_items.length > 0
             ? data.added_items
             : (data.order.items || []).filter(
-                (item: OrderItem) => !snapshot.existingItemIds.has(item.id),
+                (item: ServerOrderItem) => !snapshot.existingItemIds.has(item.id),
               );
       } else {
         const { data } = await api.post(
           '/api/orders',
           {
-            table_id: requestTableId,
+            table_id: snapshot.isTakeaway ? null : requestTableId,
             customer_id: customerId,
-            type: 'dine_in',
+            type: snapshot.isTakeaway ? 'takeaway' : 'dine_in',
+            guest_count: snapshot.isTakeaway ? undefined : snapshot.guestCount,
             special_instructions: specialInstructions,
             items,
           },
@@ -1201,52 +1721,49 @@ export default function ServerStandalonePage() {
         rawOrder = data.order;
         newItems = data.order.items || [];
       }
-      if (!isCurrent()) {
-        const suspended = suspendedDraftRef.current;
-        if (suspended?.ownerId === requestOwner && suspended.attempt?.nonce === nonce) {
-          const submitted = new Map(snapshot.draftLines.map((line) => [line.id, line.quantity]));
-          const remaining = suspended.draft.flatMap((line) => {
-            const count = submitted.get(line.id);
-            if (count === undefined) return [line];
-            return line.quantity > count ? [{ ...line, quantity: line.quantity - count }] : [];
-          });
-          suspended.draft = remaining;
-          if (suspended.orderNotes === snapshot.orderNotes) suspended.orderNotes = '';
-          suspended.attempt = null;
-          if (activeUserIdRef.current === requestOwner) {
-            setDraft(remaining);
-            setOrderNotes(suspended.orderNotes);
-            if (sendAttemptRef.current?.nonce === nonce) sendAttemptRef.current = null;
-          }
-        }
-        return;
+
+      if (!isCurrent()) return;
+      if (sendAttemptsByTableRef.current[snapshot.tableId]?.nonce === nonce) {
+        delete sendAttemptsByTableRef.current[snapshot.tableId];
       }
-      if (sendAttemptRef.current?.signature === signature) {
-        sendAttemptRef.current = null;
-      }
+
       const submittedQtyById = new Map(snapshot.draftLines.map((line) => [line.id, line.quantity]));
-      setDraft((currentLines) =>
-        currentLines.flatMap((line) => {
+      updateTableDraft(snapshot.tableId, (prev) => {
+        const remainingLines = prev.lines.flatMap((line) => {
           const ackedQty = submittedQtyById.get(line.id);
           if (ackedQty === undefined) return [line];
-          const remainingQuantity = line.quantity - ackedQty;
-          return remainingQuantity > 0 ? [{ ...line, quantity: remainingQuantity }] : [];
-        }),
-      );
-      setOrderNotes((currentNotes) => (currentNotes === snapshot.orderNotes ? '' : currentNotes));
-      if (selectedTableIdRef.current === snapshot.tableId) {
-        setCurrentOrder(rawOrder as unknown as Order);
+          const remainingQty = line.quantity - ackedQty;
+          return remainingQty > 0 ? [{ ...line, quantity: remainingQty }] : [];
+        });
+        return {
+          ...prev,
+          lines: remainingLines,
+          orderNotes: prev.orderNotes === snapshot.orderNotes ? '' : prev.orderNotes,
+          ...(snapshot.isTakeaway && remainingLines.length === 0
+            ? { customerName: '', customerPhone: '', customerMatch: null }
+            : {}),
+        };
+      });
+
+      if (selectedTableIdRef.current === snapshot.tableId && !snapshot.isTakeaway) {
+        setCurrentOrder(rawOrder as unknown as ServerOrder);
         orderLoadedTableIdRef.current = snapshot.tableId;
         setOrderLoadedTableId(snapshot.tableId);
       }
       setMobileCartOpen(false);
       await Promise.all([
-        loadAll({ allowWhileSending: true }),
-        loadOrder(snapshot.tableId, { allowWhileSending: true }),
+        loadTablesAndHeld({ allowWhileSending: true }),
+        !snapshot.isTakeaway
+          ? loadOrder(snapshot.tableId, { allowWhileSending: true })
+          : Promise.resolve(),
       ]).catch(() => {});
       if (!isCurrent()) return;
-      toast.success(t('orderSent'));
-      // rawOrder only has table_id/customer_id; the KOT/slip renderers need the nested table/customer for display.
+      toast.success(
+        snapshot.isTakeaway
+          ? t('takeawayOrderSent', { number: String(rawOrder.order_number || orderId) })
+          : t('orderSent'),
+      );
+
       const enrichedOrder = {
         ...rawOrder,
         table: snapshot.tableName ? { name: snapshot.tableName } : undefined,
@@ -1254,8 +1771,7 @@ export default function ServerStandalonePage() {
           snapshot.orderCustomer ||
           (snapshot.customerName ? { name: snapshot.customerName } : undefined),
       };
-      // Backgrounded so an unreachable printer can't block Send; sequenced (not concurrent)
-      // since KOT and bill can share a default printer and race its socket connection.
+      // Default: print KOT only; only sequence bill printing during opt-in rush-hour mode.
       void (async () => {
         await printKotForOrder(
           orderId,
@@ -1263,7 +1779,9 @@ export default function ServerStandalonePage() {
           requestToken,
           isCurrent,
         );
-        if (isCurrent()) await printOrderSlip(orderId, enrichedOrder, requestToken, isCurrent);
+        if (snapshot.printBillWithKot && isCurrent()) {
+          await printOrderSlipForRush(orderId, requestToken, isCurrent);
+        }
       })();
     } catch (error: unknown) {
       if (isCurrent()) toastApiError(error, t('couldNotSendOrder'), apiErrorT);
@@ -1273,25 +1791,20 @@ export default function ServerStandalonePage() {
     }
   }
 
-  const activeTable = tables.find((table) => table.id === selectedTableId) || null;
-  const canMoveTable = tenantCan(user as unknown as Tenant, 'tables.orders.move');
-  const draftTotal = draft.reduce((sum, line) => {
-    const addonTotal = line.addons.reduce(
-      (addonSum, addon) => addonSum + Number(addon.price || 0) * (addon.quantity || 1),
-      0,
-    );
-    return (
-      sum + ((Number(line.variant?.price ?? line.product.price) || 0) + addonTotal) * line.quantity
-    );
-  }, 0);
+  const activeTable =
+    selectedTableId && selectedTableId !== TAKEAWAY_KEY
+      ? tables.find((table) => table.id === selectedTableId) || null
+      : null;
+
   const draftQuantities = useMemo(() => {
     const quantities = new Map<string, number>();
-    for (const line of draft) {
+    for (const line of currentDraft.lines) {
       quantities.set(line.product.id, (quantities.get(line.product.id) || 0) + line.quantity);
     }
     return quantities;
-  }, [draft]);
-  const draftItemCount = draft.reduce((sum, line) => sum + line.quantity, 0);
+  }, [currentDraft.lines]);
+  const draftItemCount = getDraftLineCount(currentDraft);
+  const draftTotal = calculateDraftTotal(currentDraft.lines);
 
   if (loading) {
     return (
@@ -1605,219 +2118,208 @@ export default function ServerStandalonePage() {
     );
   }
 
-  const ticketPanelBody = (
-    <>
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">{t('currentTicket')}</h2>
-        {currentOrder && activeTable && canMoveTable && (
-          <button
-            type="button"
-            disabled={sending}
-            onClick={() => {
-              if (sendInFlightRef.current) return;
-              setMobileCartOpen(false);
-              setMoveTableModalOpen(true);
-            }}
-            className="flex items-center gap-1 text-xs font-medium text-brand hover:underline disabled:opacity-50"
-          >
-            <ArrowRightLeft size={13} />
-            {tTables('moveTable')}
-          </button>
-        )}
-      </div>
-      <div className="mt-3 grid grid-cols-2 gap-2">
-        <input
-          value={customerPhone}
-          disabled={sending}
-          onChange={(event) => handleCustomerPhoneChange(event.target.value)}
-          dir="ltr"
-          placeholder={t('phonePlaceholder')}
-          className="h-10 rounded-lg border border-border bg-background px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none disabled:opacity-50"
-        />
-        <input
-          value={customerName}
-          disabled={sending}
-          onChange={
-            customerMatch ? undefined : (event) => handleCustomerNameChange(event.target.value)
-          }
-          readOnly={!!customerMatch}
-          placeholder={
-            customerSearched
-              ? customerMatch
-                ? ''
-                : t('customerNamePlaceholder')
-              : t('customerNamePlaceholder')
-          }
-          className={`h-10 rounded-lg border px-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none disabled:opacity-50 ${customerMatch ? 'border-border bg-muted' : 'border-border bg-background'}`}
-        />
-      </div>
-      {customerSearched && (
-        <p
-          className={`mt-1 text-xs font-medium ${customerMatch ? 'text-green-600 dark:text-green-400' : 'text-red-500 dark:text-red-400'}`}
-        >
-          {customerMatch ? tPos('customerFound') : tPos('newCustomerEnterName')}
-        </p>
-      )}
+  const tablesPanelNode = (
+    <ServerTablesPanel
+      tables={tables}
+      selectedTableId={selectedTableId}
+      draftsByTable={draftsByTable}
+      heldOrdersByTable={heldOrdersByTable}
+      apiClient={api}
+      disabled={sending}
+      canManageTables={canManageTables}
+      activeFilter={tableFilter}
+      onFilterChange={setTableFilter}
+      formatPrice={(amount) => money(amount, regional)}
+      onSelectTable={selectTable}
+      onMarkTableAvailable={handleMarkTableAvailable}
+      onFloorplanRefresh={() => loadTablesAndHeld().catch(() => {})}
+      viewMode={tablesViewMode}
+      onViewModeChange={setTablesViewMode}
+    />
+  );
 
-      {currentOrder?.items && currentOrder.items.length > 0 && (
-        <div className="mt-4 border-t border-border pt-3">
-          <p className="mb-2 text-xs font-semibold uppercase text-muted-foreground">
-            {t('kitchen')}
-          </p>
-          <div className="space-y-2">
-            {currentOrder.items.map((item) => (
-              <div key={item.id} className="flex items-center gap-2 text-sm">
-                {itemStatusIcon(item.status, t)}
-                <span className="min-w-0 flex-1 truncate">
-                  <Ltr>{item.quantity}</Ltr> x{' '}
-                  {formatItemHeading(item.product_name, item.variant_selection)}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="mt-4 border-t border-border pt-3">
-        <p className="mb-2 text-xs font-semibold uppercase text-muted-foreground">
-          {t('newItems')}
-        </p>
-        {draft.length === 0 ? (
-          <p className="py-6 text-center text-sm text-muted-foreground">{t('emptyDraft')}</p>
-        ) : (
-          <div className="space-y-3">
-            {draft.map((line) => (
-              <div key={line.id} className="rounded-lg border border-border p-2">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0 flex-1">
-                    <span className="block truncate text-sm font-medium">
-                      {line.variant
-                        ? `${line.product.name} (${line.variant.name})`
-                        : line.product.name}
-                    </span>
-                    {line.addons.length > 0 && (
-                      <div className="mt-0.5 space-y-0.5">
-                        {line.addons.map((addon) => (
-                          <p key={addon.id} className="truncate text-xs text-muted-foreground">
-                            + {addon.name}
-                            {(addon.quantity || 1) > 1 ? ` x${addon.quantity}` : ''}
-                          </p>
-                        ))}
-                      </div>
-                    )}
-                    {line.special_instructions && (
-                      <p className="mt-0.5 truncate text-xs italic text-muted-foreground">
-                        {line.special_instructions}
-                      </p>
-                    )}
-                  </div>
-                  <button
-                    disabled={sending}
-                    onClick={() => removeDraftLine(line.id)}
-                    aria-label={tCommon('removeItem')}
-                    className="shrink-0 rounded-md p-1 text-muted-foreground hover:text-red-500 disabled:opacity-50"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-                <div className="mt-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <button
-                      disabled={sending}
-                      onClick={() => changeQty(line.id, -1)}
-                      className="rounded-md border border-border bg-card p-1 disabled:opacity-50"
-                    >
-                      <Minus size={14} />
-                    </button>
-                    <span className="w-6 text-center text-sm font-semibold">
-                      <Ltr>{line.quantity}</Ltr>
-                    </span>
-                    <button
-                      disabled={sending}
-                      onClick={() => changeQty(line.id, 1)}
-                      className="rounded-md border border-border bg-card p-1 disabled:opacity-50"
-                    >
-                      <Plus size={14} />
-                    </button>
-                  </div>
-                  <button
-                    disabled={sending}
-                    onClick={() => openEditDraftModal(line)}
-                    className="flex items-center gap-1 rounded-full bg-amber-100 px-2 py-1 text-xs font-medium text-amber-700 hover:bg-amber-200 disabled:opacity-50 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/60"
-                  >
-                    <SquarePen size={12} />
-                    {tCommon('edit')}
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {draft.length > 0 && (
-        <div className="mt-3">
-          <textarea
-            value={orderNotes}
-            disabled={sending}
-            onChange={(event) => handleOrderNotesChange(event.target.value)}
-            placeholder={tPos('orderNotesPlaceholder')}
-            rows={2}
-            maxLength={200}
-            className="w-full resize-none rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus:border-brand focus:outline-none disabled:opacity-50"
-          />
-          <p className="mt-0.5 text-end text-xs text-muted-foreground">
-            <Ltr>{orderNotes.length}/200</Ltr>
-          </p>
-        </div>
-      )}
-
-      <div className="mt-4 flex items-center justify-between border-t border-border pt-3">
-        <span className="text-sm text-muted-foreground">{t('draftTotal')}</span>
-        <span className="text-lg font-bold">
-          <Ltr>{money(draftTotal, regional)}</Ltr>
-        </span>
-      </div>
-      <button
-        onClick={sendDraft}
-        disabled={
-          !selectedTableId ||
-          orderLoadedTableId !== selectedTableId ||
-          draft.length === 0 ||
-          sending
-        }
-        className="mt-3 flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-brand font-semibold text-white disabled:opacity-50"
-      >
-        <Send size={17} />
-        {sending ? t('sending') : currentOrder ? t('addToOrder') : t('sendToKitchen')}
-      </button>
-    </>
+  const ticketPanelNode = (
+    <ServerTicketPanel
+      selectedTableId={selectedTableId}
+      activeTable={activeTable}
+      currentOrder={currentOrder}
+      orderLoaded={orderLoadedTableId === selectedTableId}
+      tableDraft={currentDraft}
+      heldOrder={selectedTableId ? (heldOrdersByTable.get(selectedTableId) ?? null) : null}
+      customerResults={customerResults}
+      customerSearched={customerSearched}
+      sending={sending}
+      busyActionId={busyActionId}
+      kdsEnabled={kdsEnabled}
+      billPrintingEnabled={billPrintingEnabled}
+      rushPrintBillWithKot={rushPrintBillWithKot}
+      splitChecksEnabled={splitChecksEnabled}
+      canMoveTable={canMoveTable}
+      canCreateOrders={canCreateOrders}
+      canUpdateStatus={canUpdateStatus}
+      canCancelItems={canCancelItems}
+      canVoidItems={canVoidItems}
+      canUpdateOrderCustomer={canUpdateOrderCustomer}
+      canManageTables={canManageTables}
+      canManageHeldOrders={canManageHeldOrders}
+      canReadBills={canReadBills}
+      canGenerateBills={canGenerateBills}
+      canTakePayment={canTakePayment}
+      formatPrice={(amount) => money(amount, regional)}
+      onMoveTable={() => {
+        if (sendInFlightRef.current) return;
+        setMobileCartOpen(false);
+        setMoveTableModalOpen(true);
+      }}
+      onConvertToTakeaway={handleConvertToTakeaway}
+      onMarkTableAvailable={() => activeTable && handleMarkTableAvailable(activeTable.id)}
+      onCustomerPhoneChange={handleCustomerPhoneChange}
+      onCustomerNameChange={handleCustomerNameChange}
+      onSelectCustomer={handleSelectCustomer}
+      onClearCustomer={handleClearCustomer}
+      onGuestCountChange={(count) =>
+        selectedTableId && updateTableDraft(selectedTableId, (prev) => ({ ...prev, guestCount: count }))
+      }
+      onOrderNotesChange={handleOrderNotesChange}
+      onAppendQuickNote={handleAppendQuickNote}
+      onChangeQty={changeQty}
+      onEditDraftLine={openEditDraftModal}
+      onRemoveDraftLine={removeDraftLine}
+      onRepeatOrderItem={handleRepeatOrderItem}
+      onServeItem={handleServeItem}
+      onServeAllReady={handleServeAllReady}
+      onCancelPendingItem={(item) => setConfirmCancelItem(item)}
+      onVoidItem={(item) => {
+        if (!currentOrder) return;
+        setManagerPinError('');
+        setManagerPinAction({
+          kind: 'void_item',
+          orderId: currentOrder.id,
+          itemId: item.id,
+          label: item.product_name,
+        });
+      }}
+      onCancelOrder={() => currentOrder && setConfirmCancelOrder(currentOrder)}
+      onHoldDraft={handleHoldDraft}
+      onResumeHeld={handleResumeHeld}
+      onDiscardHeld={handleDiscardHeld}
+      onOpenBillPreview={() => setBillPreviewOpen(true)}
+      onPrintBill={handlePrintBillOnDemand}
+      onOpenSplitCheck={handleOpenSplitCheck}
+      onOpenPayment={handleOpenPayment}
+      onToggleRushPrintBillWithKot={handleToggleRushPrintBillWithKot}
+      onSendDraft={sendDraft}
+    />
   );
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <header className="sticky top-0 z-20 border-b border-border bg-card/95 px-3 py-2 backdrop-blur">
-        <div className="mx-auto flex max-w-6xl items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-brand text-white">
+    <div className="flex h-[100dvh] flex-col overflow-hidden bg-background text-foreground">
+      <header className="shrink-0 border-b border-border bg-card/95 px-3 py-2 backdrop-blur">
+        <div className="flex items-center gap-2">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand text-white">
             <ChefHat size={18} />
           </div>
           <div className="min-w-0 flex-1">
-            <h1 className="truncate text-base font-semibold">{t('title')}</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="truncate text-sm font-bold sm:text-base">{t('title')}</h1>
+              <span className="hidden truncate rounded-full bg-muted px-2 py-0.5 text-[11px] font-medium text-muted-foreground sm:inline-block">
+                {user.name}
+              </span>
+              {lastSyncedAt && !offlineWarning && (
+                <span className="hidden text-[10px] text-muted-foreground xl:inline-block">
+                  <Ltr>{lastSyncedAt}</Ltr>
+                </span>
+              )}
+              {offlineWarning && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                  <WifiOff size={11} />
+                  {t('offlineBadge')}
+                </span>
+              )}
+            </div>
             <p className="truncate text-xs text-muted-foreground">
-              {activeTable
-                ? t('tableLabel', {
-                    name: activeTable.name ?? String(activeTable.number),
-                  })
-                : t('selectTable')}
+              {selectedTableId === TAKEAWAY_KEY
+                ? t('quickTakeaway')
+                : activeTable
+                  ? t('tableLabel', { name: activeTable.name ?? String(activeTable.number) })
+                  : t('selectTable')}
             </p>
           </div>
+
+          {totalReadyCount > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setTableFilter('ready');
+                setTablesDrawerOpen(true);
+                setMobileTab('tables');
+              }}
+              className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-2.5 text-xs font-bold text-white shadow-sm hover:bg-emerald-700"
+            >
+              <Bell size={15} />
+              <span>{t('readyCountBadge', { count: totalReadyCount })}</span>
+            </button>
+          )}
+
+          {/* Portrait tablet tables drawer trigger */}
           <button
+            type="button"
+            onClick={() => setTablesDrawerOpen(true)}
+            className="hidden h-10 items-center gap-1.5 rounded-lg border border-border bg-background px-3 text-xs font-semibold text-foreground hover:bg-muted md:inline-flex lg:hidden"
+          >
+            <LayoutGrid size={16} />
+            {t('tables')}
+          </button>
+
+          {billPrintingEnabled && (
+            <button
+              type="button"
+              disabled={sending}
+              aria-pressed={rushPrintBillWithKot}
+              data-testid="server-app-rush-bill-toggle"
+              onClick={handleToggleRushPrintBillWithKot}
+              title={
+                rushPrintBillWithKot ? t('rushBillPrintOnToast') : t('rushBillPrintOffToast')
+              }
+              aria-label={t('rushBillModeShort')}
+              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                rushPrintBillWithKot
+                  ? 'border-amber-500 bg-amber-500 text-white shadow-sm hover:bg-amber-600'
+                  : 'border-border bg-background text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              <Zap size={15} className={rushPrintBillWithKot ? 'fill-current' : 'text-amber-500'} />
+              <span className="hidden sm:inline">{t('rushBillHeaderLabel')}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleCycleTileSize}
+            title={t('tileSizeToggle')}
+            className="hidden h-10 min-w-10 items-center justify-center rounded-lg border border-border px-2 text-xs font-bold uppercase text-muted-foreground hover:text-foreground sm:inline-flex"
+          >
+            <Ltr>{tileSize === 'small' ? 'S' : tileSize === 'medium' ? 'M' : 'L'}</Ltr>
+          </button>
+
+          <button
+            type="button"
             disabled={sending}
             onClick={handleRefresh}
             aria-label={tSettings('refresh')}
-            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-border p-2 text-muted-foreground disabled:opacity-50"
+            className="flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-foreground disabled:opacity-50"
           >
-            <RefreshCw size={17} />
+            <RefreshCw size={16} />
+          </button>
+          <button
+            type="button"
+            disabled={sending}
+            onClick={lockOrSwitchUser}
+            aria-label={t('switchWaiter')}
+            title={t('switchWaiter')}
+            className="flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-foreground disabled:opacity-50"
+          >
+            <ArrowLeftRight size={16} />
           </button>
           <button
             type="button"
@@ -1826,56 +2328,67 @@ export default function ServerStandalonePage() {
             onClick={() => setCredentialsOpen(true)}
             aria-label={tAuth('changePasswordAndPin')}
             title={tAuth('changePasswordAndPin')}
-            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-border p-2 text-muted-foreground disabled:opacity-50"
+            className="hidden h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-foreground disabled:opacity-50 sm:flex"
           >
-            <KeyRound size={17} />
+            <KeyRound size={16} />
           </button>
           <button
+            type="button"
             onClick={logout}
             aria-label={tNav('logout')}
-            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-border p-2 text-muted-foreground"
+            className="flex h-10 w-10 items-center justify-center rounded-lg border border-border text-muted-foreground hover:text-foreground"
           >
-            <LogOut size={17} />
+            <LogOut size={16} />
+          </button>
+        </div>
+
+        {/* Phone view switcher */}
+        <div className="mt-2 grid grid-cols-2 gap-1 rounded-lg bg-muted p-1 md:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileTab('tables')}
+            className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
+              mobileTab === 'tables' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground'
+            }`}
+          >
+            {t('tables')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileTab('menu')}
+            className={`rounded-md py-1.5 text-xs font-semibold transition-colors ${
+              mobileTab === 'menu' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground'
+            }`}
+          >
+            {t('menuTab')}
           </button>
         </div>
       </header>
 
-      {tablesLoaded && tables.length === 0 ? (
-        <div className="flex min-h-[70vh] flex-col items-center justify-center gap-3 px-6 text-center">
+      {tablesLoaded && tables.length === 0 && selectedTableId !== TAKEAWAY_KEY ? (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
           <LayoutGrid size={44} className="text-muted-foreground" />
           <h2 className="text-lg font-semibold">{t('noTablesTitle')}</h2>
           <p className="max-w-sm text-sm text-muted-foreground">{t('noTablesHint')}</p>
+          <Button onClick={() => selectTable(TAKEAWAY_KEY)}>{t('quickTakeaway')}</Button>
         </div>
       ) : (
-        <main className="mx-auto grid max-w-6xl min-w-0 gap-3 p-3 lg:grid-cols-[220px_1fr_340px]">
-          <section className="min-w-0 rounded-lg border border-border bg-card p-3">
-            <h2 className="mb-2 text-xs font-semibold uppercase text-muted-foreground">
-              {t('tables')}
-            </h2>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-1">
-              {tables.map((table) => {
-                const selected = table.id === selectedTableId;
-                const order = table.activeOrder || table.current_order;
-                return (
-                  <button
-                    key={table.id}
-                    disabled={sending}
-                    onClick={() => selectTable(table.id)}
-                    className={`min-h-14 rounded-lg border px-2 py-2 text-start disabled:opacity-50 ${selected ? 'border-brand bg-brand/10' : 'border-border bg-card'}`}
-                  >
-                    <span className="block truncate text-sm font-semibold">
-                      {table.name || table.number}
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      {order ? t('openOrder') : tTables('statusAvailable')}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+        <main className="grid min-h-0 flex-1 gap-2.5 overflow-hidden p-2.5 md:grid-cols-[minmax(0,1fr)_330px] lg:grid-cols-[270px_minmax(0,1fr)_350px] xl:grid-cols-[300px_minmax(0,1fr)_380px]">
+          {/* Tables panel: visible permanently on lg+, toggled on phone */}
+          <section
+            className={`${
+              mobileTab === 'tables' ? 'flex' : 'hidden'
+            } min-h-0 min-w-0 flex-col rounded-xl border border-border bg-card p-2.5 lg:flex`}
+          >
+            {tablesPanelNode}
           </section>
 
-          <section className="flex h-[calc(100dvh-5rem)] min-h-96 min-w-0 flex-col rounded-lg border border-border bg-card p-3">
+          {/* Menu panel */}
+          <section
+            className={`${
+              mobileTab === 'menu' ? 'flex' : 'hidden'
+            } min-h-0 min-w-0 flex-col rounded-xl border border-border bg-card p-2.5 md:flex`}
+          >
             <ProductGrid
               categories={categories}
               products={products}
@@ -1887,54 +2400,70 @@ export default function ServerStandalonePage() {
               categorySort={regional?.category_sort}
               itemSort={regional?.item_sort}
               disabled={sending}
-              onProductClick={(product, quantity) => {
+              onProductClick={(product, qty) => {
                 if (sendInFlightRef.current) return;
                 if (productNeedsCustomizer(product)) {
-                  openAddonModal(product, quantity, null);
-                } else addDraftLine(product, quantity, [], '');
+                  openAddonModal(product, qty, null);
+                } else addDraftLine(product, qty, [], '');
               }}
-              onScannedVariant={(product, variant, quantity) => {
+              onCustomizeProduct={(product, qty) => openAddonModal(product, qty, null)}
+              onScannedVariant={(product, variant, qty) => {
                 if (sendInFlightRef.current) return;
                 if (scannedVariantNeedsCustomizer(product, variant)) {
-                  openAddonModal(product, quantity, variant);
-                } else addDraftLine(product, quantity, [], '', variant);
+                  openAddonModal(product, qty, variant);
+                } else addDraftLine(product, qty, [], '', variant);
               }}
-              onScaledProduct={(product, quantity) => {
+              onScaledProduct={(product, qty) => {
                 if (sendInFlightRef.current) return;
-                addDraftLine(product, quantity, [], '');
+                addDraftLine(product, qty, [], '');
               }}
               cartQuantities={draftQuantities}
               formatPrice={(amount) => money(amount, regional)}
-              showImages={true}
-              gridClassName="grid-cols-2 sm:grid-cols-3 xl:grid-cols-4"
+              gridClassName="grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5"
               searchPlaceholder={t('searchMenu')}
             />
           </section>
 
-          <section className="hidden min-w-0 rounded-lg border border-border bg-card p-3 md:block md:sticky md:top-16 md:self-start">
-            {ticketPanelBody}
+          {/* Ticket panel: always side-by-side on md+ portrait & landscape tablets */}
+          <section className="hidden min-h-0 min-w-0 flex-col rounded-xl border border-border bg-card p-2.5 md:flex">
+            {ticketPanelNode}
           </section>
         </main>
       )}
 
+      {/* Portrait tablet tables drawer */}
+      <Drawer open={tablesDrawerOpen} onOpenChange={setTablesDrawerOpen}>
+        <DrawerContent className="h-[85dvh] text-foreground">
+          <div className="flex h-full min-h-0 flex-col px-3 pb-3 pt-2">{tablesPanelNode}</div>
+        </DrawerContent>
+      </Drawer>
+
+      {/* Phone cart drawer */}
       <Drawer open={mobileCartOpen} onOpenChange={setMobileCartOpen}>
         <DrawerTrigger asChild>
           <button
-            className="fixed bottom-5 end-5 z-40 flex h-14 w-14 items-center justify-center rounded-full bg-brand text-white shadow-lg hover:bg-brand-hover active:bg-brand-hover md:hidden"
+            className="fixed bottom-5 end-5 z-40 flex h-14 items-center gap-2 rounded-full bg-brand px-4 text-white shadow-lg hover:bg-brand-hover active:bg-brand-hover md:hidden"
             aria-label={t('currentTicket')}
           >
-            <ShoppingCart size={22} />
+            <ShoppingCart size={20} />
             {draftItemCount > 0 && (
-              <span className="absolute -top-0.5 -end-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-xs font-bold text-white">
+              <span className="text-sm font-bold tabular-nums">
+                <Ltr>{money(draftTotal, regional)}</Ltr>
+              </span>
+            )}
+            {draftItemCount > 0 && (
+              <span className="flex h-5 min-w-5 items-center justify-center rounded-full bg-red-500 px-1 text-xs font-bold text-white">
                 <Ltr>{draftItemCount}</Ltr>
               </span>
             )}
           </button>
         </DrawerTrigger>
-        <DrawerContent className="max-h-[85vh] text-foreground">
-          <div className="max-h-[80vh] overflow-y-auto px-3 pb-3">{ticketPanelBody}</div>
+        <DrawerContent className="h-[88dvh] text-foreground">
+          <div className="flex h-full min-h-0 flex-col px-3 pb-3 pt-2">{ticketPanelNode}</div>
         </DrawerContent>
       </Drawer>
+
+      {/* Full floorplan modal for spacious tapping on lg+ when plan mode is chosen? Inline already works nicely; keep toggle simple. */}
 
       {addonModalProduct && (
         <AddonModal
@@ -1943,11 +2472,11 @@ export default function ServerStandalonePage() {
           country={regional?.country}
           initialQuantity={addonModalQuantity}
           initialVariant={addonModalVariant}
-          onAdd={(addedProduct, quantity, addons, instructions, variant) => {
+          onAdd={(addedProduct, qty, addons, instructions, variant) => {
             if (sendInFlightRef.current || addonModalSendSeqRef.current !== sendSeqRef.current) {
               return;
             }
-            addDraftLine(addedProduct, quantity, addons, instructions, variant);
+            addDraftLine(addedProduct, qty, addons, instructions, variant);
           }}
           onClose={() => {
             setAddonModalProduct(null);
@@ -1967,11 +2496,11 @@ export default function ServerStandalonePage() {
           initialAddons={editingDraftLine.addons}
           initialInstructions={editingDraftLine.special_instructions}
           initialVariant={editingDraftLine.variant}
-          onAdd={(_editedProduct, quantity, addons, instructions, variant) => {
+          onAdd={(_editedProduct, qty, addons, instructions, variant) => {
             if (sendInFlightRef.current || editingDraftSendSeqRef.current !== sendSeqRef.current) {
               return;
             }
-            updateDraftLine(editingDraftLine.id, quantity, addons, instructions, variant);
+            updateDraftLine(editingDraftLine.id, qty, addons, instructions, variant);
           }}
           onClose={() => setEditingDraftLine(null)}
         />
@@ -1980,49 +2509,203 @@ export default function ServerStandalonePage() {
       {moveTableModalOpen && activeTable && currentOrder && canMoveTable && (
         <MoveTableModal
           sourceTable={
-            {
-              ...activeTable,
-              activeOrder: currentOrder,
-            } as unknown as FullTable
+            { ...activeTable, activeOrder: currentOrder } as unknown as FullTable
           }
           apiClient={api || undefined}
           formatPrice={(amount) => money(amount, regional)}
           onClose={() => setMoveTableModalOpen(false)}
           onSuccess={async (movedData) => {
             const sourceTableId = String(
-              (movedData.sourceTable as Table | undefined)?.id ?? activeTable.id,
+              (movedData.sourceTable as ServerTable | undefined)?.id ?? activeTable.id,
             );
-            const targetTable = movedData.targetTable as Table;
+            const targetTable = movedData.targetTable as ServerTable;
             const targetTableId = String(targetTable.id);
             const targetTableName = targetTable.name || targetTable.number;
-            if (sendAttemptRef.current?.snapshot.tableId === sourceTableId) {
-              const prevAttempt = sendAttemptRef.current;
+            const prevAttempt = sendAttemptsByTableRef.current[sourceTableId];
+            if (prevAttempt) {
               const nextSnapshot: SendSnapshot = {
                 ...prevAttempt.snapshot,
                 tableId: targetTableId,
                 requestTableId: prevAttempt.snapshot.requestTableId ?? prevAttempt.snapshot.tableId,
                 tableName: targetTableName ?? prevAttempt.snapshot.tableName,
               };
-              sendAttemptRef.current = {
+              sendAttemptsByTableRef.current[targetTableId] = {
                 signature: sendAttemptSignature(
                   targetTableId,
                   nextSnapshot.draftLines,
                   nextSnapshot.customerName,
                   nextSnapshot.customerPhone,
                   nextSnapshot.orderNotes,
+                  nextSnapshot.guestCount,
                 ),
                 nonce: prevAttempt.nonce,
                 snapshot: nextSnapshot,
               };
+              delete sendAttemptsByTableRef.current[sourceTableId];
             }
             setMoveTableModalOpen(false);
             if (selectedTableIdRef.current === sourceTableId) {
               selectTable(targetTableId);
             }
-            await loadAll().catch(() => {});
+            await loadTablesAndHeld().catch(() => {});
           }}
         />
       )}
+
+      {billPreviewOpen && currentOrder && (
+        <ServerBillPreviewModal
+          order={currentOrder}
+          tableName={activeTable?.name || activeTable?.number || null}
+          formatPrice={(amount) => money(amount, regional)}
+          canPrintBill={billPrintingEnabled}
+          printing={busyActionId === 'print-bill'}
+          onPrintBill={handlePrintBillOnDemand}
+          onClose={() => setBillPreviewOpen(false)}
+        />
+      )}
+
+      {managerPinAction && (
+        <ServerManagerPinModal
+          title={
+            managerPinAction.kind === 'void_item'
+              ? t('voidItemTitle')
+              : t('cancelOrderTitle', { number: managerPinAction.orderNumber })
+          }
+          description={
+            managerPinAction.kind === 'void_item'
+              ? t('voidItemDesc', { name: managerPinAction.label })
+              : t('cancelOrderDesc')
+          }
+          confirmLabel={
+            managerPinAction.kind === 'void_item' ? t('voidItem') : t('cancelOrder')
+          }
+          busy={managerPinBusy}
+          error={managerPinError}
+          onConfirm={handleManagerPinConfirm}
+          onClose={() => {
+            setManagerPinAction(null);
+            setManagerPinError('');
+          }}
+        />
+      )}
+
+      {confirmCancelItem && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-xs rounded-2xl border border-border bg-card p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-2">
+              <h2 className="text-base font-bold text-foreground">{t('cancelItemTitle')}</h2>
+              <button
+                type="button"
+                onClick={() => setConfirmCancelItem(null)}
+                aria-label={tCommon('close')}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p className="mt-2 text-sm text-muted-foreground">
+              {t('cancelItemDesc', { name: confirmCancelItem.product_name })}
+            </p>
+            <div className="mt-4 flex gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setConfirmCancelItem(null)}
+                className="flex-1"
+              >
+                {tCommon('cancel')}
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={handleCancelPendingItemConfirmed}
+                className="flex-1"
+              >
+                {t('cancelItem')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmCancelOrder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="w-full max-w-xs rounded-2xl border border-border bg-card p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-2">
+              <h2 className="text-base font-bold text-foreground">
+                {t('cancelOrderTitle', { number: confirmCancelOrder.order_number })}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setConfirmCancelOrder(null)}
+                aria-label={tCommon('close')}
+                className="text-muted-foreground hover:text-foreground"
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <p className="mt-2 text-sm text-muted-foreground">{t('cancelOrderDesc')}</p>
+            <div className="mt-4 flex gap-2">
+              <Button
+                variant="outline"
+                onClick={() => setConfirmCancelOrder(null)}
+                className="flex-1"
+              >
+                {tCommon('cancel')}
+              </Button>
+              <Button
+                variant="destructive"
+                onClick={handleCancelOrderConfirmed}
+                className="flex-1"
+              >
+                {t('cancelOrder')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {splitModalState && (
+        <SplitCheckModal
+          bill={splitModalState.bill}
+          order={splitModalState.order}
+          apiClient={api || undefined}
+          formatPrice={(amount) => money(amount, regional)}
+          onClose={() => setSplitModalState(null)}
+          onSplit={async (bills, departingBill) => {
+            setSplitModalState(null);
+            toast.success(t('splitCheckSuccess'));
+            await loadTablesAndHeld().catch(() => {});
+            if (currentOrder) await loadOrder(selectedTableId).catch(() => {});
+            if (canTakePayment && departingBill) {
+              setPaymentModalBills([departingBill]);
+            } else if (canTakePayment && bills.length > 0) {
+              setPaymentModalBills(bills);
+            }
+          }}
+        />
+      )}
+
+      {paymentModalBills && api && (
+        <ServerPaymentModal
+          api={api}
+          bills={paymentModalBills}
+          formatPrice={(amount) => money(amount, regional)}
+          onClose={() => setPaymentModalBills(null)}
+          onPaid={async (_updatedBill, allSettled) => {
+            if (allSettled) {
+              setPaymentModalBills(null);
+              setCurrentOrder(null);
+            } else if (currentOrder) {
+              const refreshed = await ensureOrderBills(currentOrder.id);
+              if (refreshed) setPaymentModalBills(refreshed.all);
+            }
+            await loadTablesAndHeld().catch(() => {});
+            if (!allSettled && selectedTableId && selectedTableId !== TAKEAWAY_KEY) {
+              await loadOrder(selectedTableId).catch(() => {});
+            }
+          }}
+        />
+      )}
+
       {api && (
         <AccountCredentialsDialog
           open={credentialsOpen}

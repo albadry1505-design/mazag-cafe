@@ -89,8 +89,12 @@ export {
   projectOrderItems,
   reconcileSnapshotAllocations,
 };
+import Decimal from 'decimal.js';
 import { applyPayableRounding } from '../services/tax-engine';
 import { calculateOrderTotals, recomputeOrderTotals } from '../services/orders';
+import { computeCustomerWalletBalance } from '../services/loyalty';
+import { computeBillItemRefundableCentsMap } from '../services/refund';
+import { syncTableStatusFromOrders } from '../services/tables';
 import {
   chargeIdsAfterToggle,
   getChargeDefinitions,
@@ -444,17 +448,7 @@ export function addBillLoyaltyFields(
   const loyaltyEnabled = ['true', '1'].includes(getSettingValue('loyalty_enabled') || '');
   let pointsBalance: number | null = null;
   if (loyaltyEnabled) {
-    const credits = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'credit'`,
-      )
-      .get(bill.customer_id) as { total: number };
-    const debits = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'debit'`,
-      )
-      .get(bill.customer_id) as { total: number };
-    pointsBalance = Math.max(0, Number(credits.total) - Number(debits.total));
+    pointsBalance = computeCustomerWalletBalance(db, bill.customer_id);
   }
 
   return {
@@ -502,7 +496,9 @@ export function getOrderWithItems(
     }
   }
   const itemRows = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(orderId) as any[];
-  const minorFactor = getCurrencyMinorUnitFactor(getTenantCurrency());
+  const tenantCurrency = getTenantCurrency();
+  const decimals = getCurrencyFractionDigits(tenantCurrency);
+  const minorFactor = getCurrencyMinorUnitFactor(tenantCurrency);
   const projectedItems = projectOrderItems(
     order,
     itemRows,
@@ -519,6 +515,21 @@ export function getOrderWithItems(
           persistedTaxBreakdown,
           minorFactor,
         );
+  const refundableCentsMap =
+    billId === undefined ? null : computeBillItemRefundableCentsMap(db, billId, tenantCurrency);
+  const itemsWithRefundable = childScopedItems.map((item) => {
+    const parsed = parseItemJson(item);
+    if (!refundableCentsMap) return parsed;
+    const itemCents = refundableCentsMap.get(Number(parsed.id));
+    if (itemCents === undefined) return parsed;
+    return {
+      ...parsed,
+      refundable_total: new Decimal(itemCents)
+        .div(minorFactor)
+        .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+        .toNumber(),
+    };
+  });
   const table = order.table_id
     ? (db.prepare('SELECT * FROM tables WHERE id = ?').get(order.table_id) as {
         number?: string | number;
@@ -526,7 +537,7 @@ export function getOrderWithItems(
     : null;
   return {
     ...order,
-    items: attachEffectiveAddons(db, childScopedItems.map(parseItemJson)),
+    items: attachEffectiveAddons(db, itemsWithRefundable),
     ...(table ? { table: { name: table.number } } : {}),
   };
 }
@@ -743,7 +754,12 @@ router.post('/generate', requirePermission('bills.generate'), (req: Request, res
 
         const paidAmount = Number(existingBill.paid_amount || 0);
         if (totalsChanged) {
-          const newBalance = Math.max(0, roundedOrderTotal - paidAmount);
+          const minorFactor = getCurrencyMinorUnitFactor(currency);
+          const newBalance =
+            Math.max(
+              0,
+              Math.round(roundedOrderTotal * minorFactor) - Math.round(paidAmount * minorFactor),
+            ) / minorFactor;
           db.prepare(`
             UPDATE bills
             SET subtotal       = ?,
@@ -1779,6 +1795,7 @@ export function syncUnpaidBillsForOrder(
   );
 
   if (!splitBills) {
+    const minorFactor = getCurrencyMinorUnitFactor(tenantCurrency);
     const update = db.prepare(`
       UPDATE bills SET subtotal = ?, total = ?, balance = ?, tax_amount = ?, tax_breakdown = ?, tax_snapshot = ?,
         discount_amount = ?, delivery_charge = ?, packaging_charge = ?, service_charge = ?,
@@ -1787,7 +1804,9 @@ export function syncUnpaidBillsForOrder(
     `);
     for (const bill of unpaidBills) {
       const paidAmount = Number(bill.paid_amount || 0);
-      const newBalance = Math.max(0, billTotal - paidAmount);
+      const newBalance =
+        Math.max(0, Math.round(billTotal * minorFactor) - Math.round(paidAmount * minorFactor)) /
+        minorFactor;
       update.run(
         source.subtotal,
         billTotal,
@@ -2059,7 +2078,7 @@ router.post(
             sourceAllocations.every(
               (row) =>
                 Number.isSafeInteger(Number(row.order_item_id)) &&
-                Number.isSafeInteger(Number(row.quantity)) &&
+                Number.isFinite(Number(row.quantity)) &&
                 Number(row.quantity) > 0,
             );
           if (!wellFormed) throw splitSourceAllocationError();
@@ -2114,7 +2133,7 @@ router.post(
             .all(txnSource.order_id) as any[];
         }
         const txnItemById = new Map(txnActiveItems.map((item) => [Number(item.id), item]));
-        const txnAssigned = new Map<number, number>();
+        const txnAssigned = new Map<number, Decimal>();
 
         const txnNormalized = checks.map((check: any, index: number) => {
           const label =
@@ -2128,9 +2147,16 @@ router.post(
           const seenItems = new Set<number>();
           const items = check.items.map((entry: any) => {
             const itemId = Number(entry?.order_item_id);
-            const quantity = Number(entry?.quantity);
+            const rawQuantity = Number(entry?.quantity);
             const item = txnItemById.get(itemId);
-            if (!item || !Number.isSafeInteger(quantity) || quantity < 1)
+            if (!item || !Number.isFinite(rawQuantity) || rawQuantity <= 0)
+              throw Object.assign(new Error(`Invalid item allocation in ${label}`), {
+                statusCode: 400,
+              });
+            const quantity = new Decimal(rawQuantity)
+              .toDecimalPlaces(4, Decimal.ROUND_HALF_UP)
+              .toNumber();
+            if (quantity <= 0)
               throw Object.assign(new Error(`Invalid item allocation in ${label}`), {
                 statusCode: 400,
               });
@@ -2139,14 +2165,16 @@ router.post(
                 statusCode: 400,
               });
             seenItems.add(itemId);
-            txnAssigned.set(itemId, (txnAssigned.get(itemId) || 0) + quantity);
+            txnAssigned.set(itemId, (txnAssigned.get(itemId) || new Decimal(0)).plus(quantity));
             return { item, quantity };
           });
           return { label, items };
         });
 
         for (const item of txnActiveItems) {
-          if ((txnAssigned.get(Number(item.id)) || 0) !== Number(item.quantity)) {
+          const expectedQty = new Decimal(Number(item.quantity));
+          const assignedQty = txnAssigned.get(Number(item.id)) || new Decimal(0);
+          if (assignedQty.minus(expectedQty).abs().gt(1e-6)) {
             throw Object.assign(new Error(`Allocate all ${item.quantity} × ${item.product_name}`), {
               statusCode: 400,
             });
@@ -2847,17 +2875,7 @@ function preparePaymentBatch(
         'Customer association is required for wallet payment',
         'wallet_customer_required',
       );
-    const credits = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'credit' AND (expires_at IS NULL OR expires_at > datetime('now'))`,
-      )
-      .get(effectiveCustomerId) as { total: number };
-    const debits = db
-      .prepare(
-        `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'debit'`,
-      )
-      .get(effectiveCustomerId) as { total: number };
-    const walletPoints = Math.max(0, Number(credits.total) - Number(debits.total));
+    const walletPoints = computeCustomerWalletBalance(db, effectiveCustomerId);
     const pointsRequired =
       (prepared
         .filter((line) => line.payment.method === 'wallet')
@@ -2898,22 +2916,25 @@ function calculateCashback(
   const fullOrderCashback = items.reduce((sum, item) => {
     const discountShare =
       order?.discount_amount > 0 && order?.subtotal > 0
-        ? (order.discount_amount * item.subtotal) / order.subtotal
-        : 0;
+        ? new Decimal(order.discount_amount).mul(item.subtotal).div(order.subtotal)
+        : new Decimal(0);
     const rate = item.cb_percent !== null ? item.cb_percent : globalRate;
     return (
       sum +
       (rate > 0
-        ? Math.floor((Math.max(0, item.subtotal - discountShare) * rate) / 100) *
-          LOYALTY_REDEMPTION_RATE
+        ? Decimal.max(0, new Decimal(item.subtotal).minus(discountShare))
+            .mul(rate)
+            .div(100)
+            .floor()
+            .toNumber() * LOYALTY_REDEMPTION_RATE
         : 0)
     );
   }, 0);
-  const splitRatio =
+  const splitRatioDec =
     Number(order?.subtotal || 0) > 0 && bill.split_group_id
-      ? Math.min(1, Number(bill.subtotal || 0) / Number(order.subtotal))
-      : 1;
-  return Math.floor(fullOrderCashback * splitRatio);
+      ? Decimal.min(1, new Decimal(bill.subtotal || 0).div(order.subtotal))
+      : new Decimal(1);
+  return new Decimal(fullOrderCashback).mul(splitRatioDec).floor().toNumber();
 }
 
 const pendingExactBalanceAutomations = new Map<
@@ -3063,10 +3084,7 @@ export function reconcileOrderSettlement(
           "UPDATE orders SET status = 'completed', completed_at = ?, updated_at = ? WHERE id = ?",
         ).run(changedAt, changedAt, orderRow.id);
         if (orderRow.table_id) {
-          db.prepare("UPDATE tables SET status = 'available', updated_at = ? WHERE id = ?").run(
-            changedAt,
-            orderRow.table_id,
-          );
+          syncTableStatusFromOrders(db, orderRow.table_id, changedAt);
         }
       }
     }
@@ -4395,13 +4413,15 @@ router.post(
         assertScheduledOrderUnpaidForEdit(db, currentBill.order_id, currentOrder);
 
         const freshTotals = calculateOrderTotals(db, currentBill.order_id);
-        let freshDiscountAmount: number;
+        let freshDiscountDec: Decimal;
         if (type === 'percentage') {
-          freshDiscountAmount = (freshTotals.subtotal * value) / 100;
+          freshDiscountDec = new Decimal(freshTotals.subtotal).mul(value).div(100);
         } else {
-          freshDiscountAmount = Math.min(value, freshTotals.subtotal);
+          freshDiscountDec = Decimal.min(value, freshTotals.subtotal);
         }
-        freshDiscountAmount = Number(freshDiscountAmount.toFixed(decimals));
+        const freshDiscountAmount = freshDiscountDec
+          .toDecimalPlaces(decimals, Decimal.ROUND_HALF_UP)
+          .toNumber();
 
         const freshCustomer = currentBill.customer_id
           ? ((db.prepare('SELECT * FROM customers WHERE id = ?').get(currentBill.customer_id) as
@@ -4457,7 +4477,12 @@ router.post(
             { statusCode: 409, diagnosticCode: 'below_collected_funds' },
           );
         }
-        const freshNewBalance = Math.max(0, freshNewTotal - freshPaidAmount);
+        const minorFactor = getCurrencyMinorUnitFactor(currency);
+        const freshNewBalance =
+          Math.max(
+            0,
+            Math.round(freshNewTotal * minorFactor) - Math.round(freshPaidAmount * minorFactor),
+          ) / minorFactor;
         const kitchenStatus = checkKitchenDeliveryStatus(
           db,
           currentBill.order_id,

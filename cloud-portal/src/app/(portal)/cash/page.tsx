@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, RefreshCw, Wallet } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { fetchAllRows } from '@/lib/supabase/paginate';
 import { usePortal } from '@/components/PortalContext';
 import { useLang } from '@/lib/i18n';
 import { currentBusinessDate, dayBoundsUtc } from '@/lib/business-date';
@@ -63,33 +64,52 @@ export default function CashPage() {
         .order('business_date', { ascending: false })
         .order('id', { ascending: false })
         .limit(60),
-      supabase
-        .from('pos_bills')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('paid_at', startIso)
-        .lt('paid_at', endIso),
-      supabase
-        .from('pos_refunds')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('created_at', startIso)
-        .lt('created_at', endIso),
-      supabase
-        .from('pos_cash_drawer_movements')
-        .select('*')
-        .eq('store_id', storeId)
-        .eq('business_date', today)
-        .is('voided_at', null),
-      supabase.from('pos_staff').select('*').eq('store_id', storeId),
+      fetchAllRows<BillRow>((from, to) =>
+        supabase
+          .from('pos_bills')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('paid_at', startIso)
+          .lt('paid_at', endIso)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<RefundRow>((from, to) =>
+        supabase
+          .from('pos_refunds')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('created_at', startIso)
+          .lt('created_at', endIso)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<CashDrawerMovementRow>((from, to) =>
+        supabase
+          .from('pos_cash_drawer_movements')
+          .select('*')
+          .eq('store_id', storeId)
+          .eq('business_date', today)
+          .is('voided_at', null)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<StaffRow>((from, to) =>
+        supabase
+          .from('pos_staff')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
     setSessions((sessRes.data ?? []) as CashSessionRow[]);
     setClosures((closRes.data ?? []) as CashClosureRow[]);
-    setTodayBills((billsRes.data ?? []) as BillRow[]);
-    setTodayRefunds((refRes.data ?? []) as RefundRow[]);
-    setTodayMovements((movRes.data ?? []) as CashDrawerMovementRow[]);
-    setStaff((staffRes.data ?? []) as StaffRow[]);
+    setTodayBills(billsRes.data);
+    setTodayRefunds(refRes.data);
+    setTodayMovements(movRes.data);
+    setStaff(staffRes.data);
     setLoading(false);
   }, [activeStore, today, tz, dayStart, supabase]);
 

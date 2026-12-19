@@ -11,7 +11,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
-import { Loader2, Lock, Printer, AlertTriangle } from 'lucide-react';
+import { Loader2, Lock, Printer, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { CashSessionModel } from '@/hooks/useCashSession';
 
 /** Shift-close ("Cerrar turno") modal. Pure view over useCashSession:
@@ -28,6 +28,8 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
     setSelectedSessionId,
     countedInput,
     setCountedInput,
+    notesInput = '',
+    setNotesInput,
     submitting,
     submitError,
     closedResult,
@@ -60,16 +62,18 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
       setClosedResult(null);
       setSubmitError(null);
       setCountedInput('');
+      setNotesInput?.('');
       setSelectedSessionId(null);
       setClosePreview(null);
       setHasPrinted(false);
     }
     setCloseModalOpen(next);
   };
+  const previewSummary = closePreview?.summary ?? null;
   return (
     <Dialog open={closeModalOpen} onOpenChange={closeModal}>
       <DialogContent
-        className="sm:max-w-md max-h-[90vh] flex flex-col"
+        className="sm:max-w-lg max-h-[90vh] flex flex-col"
         onInteractOutside={(e) => e.preventDefault()}
       >
         <DialogHeader>
@@ -158,6 +162,74 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
                   )}
                 </div>
               )}
+              {previewSummary && (
+                <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-2.5 text-xs">
+                  <p className="font-semibold text-foreground">{t('shiftSummaryTitle')}</p>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <div className="rounded-md bg-background/80 border border-border/60 p-2">
+                      <p className="text-[11px] text-muted-foreground">{t('shiftDetailsNet')}</p>
+                      <p className="font-semibold text-foreground">
+                        <Ltr>{fmt(previewSummary.net_collected_cents / minorFactor)}</Ltr>
+                      </p>
+                      <p className="text-[10px] text-muted-foreground">
+                        {t('billsCount', { count: previewSummary.bill_count })}
+                      </p>
+                    </div>
+                    <div className="rounded-md bg-background/80 border border-border/60 p-2">
+                      <p className="text-[11px] text-muted-foreground">{t('openingFloat')}</p>
+                      <p className="font-semibold text-foreground">
+                        <Ltr>{fmt(previewSummary.opening_float_cents / minorFactor)}</Ltr>
+                      </p>
+                    </div>
+                    <div className="rounded-md bg-background/80 border border-border/60 p-2">
+                      <p className="text-[11px] text-muted-foreground">{t('refunds')}</p>
+                      <p className="font-semibold text-foreground">
+                        <Ltr>{fmt(previewSummary.refunded_cents / minorFactor)}</Ltr>
+                      </p>
+                    </div>
+                  </div>
+                  {(previewSummary.pay_in_cents > 0 ||
+                    previewSummary.pay_out_cents > 0 ||
+                    previewSummary.safe_drop_cents > 0) && (
+                    <div className="grid grid-cols-3 gap-2 pt-1 border-t border-border/60">
+                      <div>
+                        <span className="text-muted-foreground">{t('payIn')}: </span>
+                        <span className="font-medium">
+                          <Ltr>{fmt(previewSummary.pay_in_cents / minorFactor)}</Ltr>
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-muted-foreground">{t('payOut')}: </span>
+                        <span className="font-medium">
+                          <Ltr>{fmt(previewSummary.pay_out_cents / minorFactor)}</Ltr>
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-muted-foreground">{t('safeDrop')}: </span>
+                        <span className="font-medium">
+                          <Ltr>{fmt(previewSummary.safe_drop_cents / minorFactor)}</Ltr>
+                        </span>
+                      </div>
+                    </div>
+                  )}
+                  {previewSummary.payment_methods.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border/60">
+                      {previewSummary.payment_methods.map((pm) => (
+                        <span
+                          key={pm.method}
+                          className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[11px]"
+                        >
+                          <span>{pm.method}</span>
+                          <span className="font-semibold">
+                            <Ltr>{fmt(pm.total_cents / minorFactor)}</Ltr>
+                          </span>
+                          <span className="text-muted-foreground">×{pm.count}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">{t('expectedCash')}</span>
                 <span className="font-semibold text-foreground">
@@ -182,6 +254,25 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
                   placeholder="0"
                 />
               </div>
+              {setNotesInput && (
+                <div>
+                  <label
+                    htmlFor="shift-close-notes"
+                    className="block text-sm text-muted-foreground mb-1"
+                  >
+                    {t('closureNotes')}
+                  </label>
+                  <textarea
+                    id="shift-close-notes"
+                    rows={2}
+                    maxLength={500}
+                    value={notesInput}
+                    onChange={(e) => setNotesInput(e.target.value)}
+                    placeholder={t('shiftNotesPlaceholder')}
+                    className="w-full rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground resize-none"
+                  />
+                </div>
+              )}
               {variancePreviewCents !== null && (
                 <div className="flex items-center justify-between text-sm">
                   <span className="text-muted-foreground">{t('variance')}</span>
@@ -193,24 +284,77 @@ export function ShiftCloseModal({ model }: { model: CashSessionModel }) {
             </>
           )}
           {closedResult && (
-            <div className="space-y-2 text-sm">
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">{t('expectedCash')}</span>
-                <span className="font-semibold text-foreground">
-                  <Ltr>{fmt(closedResult.expected_cash_cents / minorFactor)}</Ltr>
+            <div className="space-y-3 text-sm">
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-3 py-2 text-emerald-800 dark:text-emerald-200">
+                <CheckCircle2 size={16} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span className="font-medium">
+                  {t('shiftClosed')}
+                  {closedResult.z_number ? ` · Z #${closedResult.z_number}` : ''}
                 </span>
               </div>
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">{t('countedCash')}</span>
-                <span className="font-semibold text-foreground">
-                  <Ltr>{fmt(closedResult.counted_cash_cents / minorFactor)}</Ltr>
-                </span>
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-muted-foreground">{t('variance')}</span>
-                <span className="font-semibold text-foreground">
-                  <Ltr>{fmt(closedResult.variance_cents / minorFactor)}</Ltr>
-                </span>
+              {typeof closedResult.net_collected_cents === 'number' && (
+                <div className="grid grid-cols-2 gap-2 text-xs">
+                  <div className="rounded-lg border border-border p-2.5 bg-muted/30">
+                    <p className="text-muted-foreground">{t('shiftDetailsNet')}</p>
+                    <p className="text-base font-semibold text-foreground">
+                      <Ltr>{fmt(closedResult.net_collected_cents / minorFactor)}</Ltr>
+                    </p>
+                    {typeof closedResult.bill_count === 'number' && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {t('billsCount', { count: closedResult.bill_count })}
+                      </p>
+                    )}
+                  </div>
+                  <div className="rounded-lg border border-border p-2.5 bg-muted/30">
+                    <p className="text-muted-foreground">{t('openingFloat')}</p>
+                    <p className="text-base font-semibold text-foreground">
+                      <Ltr>{fmt((closedResult.opening_float_cents ?? 0) / minorFactor)}</Ltr>
+                    </p>
+                  </div>
+                </div>
+              )}
+              {Array.isArray(closedResult.payment_methods) &&
+                closedResult.payment_methods.length > 0 && (
+                  <div className="rounded-lg border border-border p-2.5 space-y-1.5 text-xs">
+                    <p className="font-medium text-muted-foreground">{t('ticketSectionPayments')}</p>
+                    {closedResult.payment_methods.map((pm) => (
+                      <div key={pm.method} className="flex items-center justify-between">
+                        <span>{pm.method}</span>
+                        <span className="font-medium">
+                          <Ltr>{fmt(pm.total_cents / minorFactor)}</Ltr>
+                          <span className="ms-1.5 text-muted-foreground">×{pm.count}</span>
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              <div className="space-y-2 rounded-lg border border-border p-3 bg-muted/20">
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">{t('expectedCash')}</span>
+                  <span className="font-semibold text-foreground">
+                    <Ltr>{fmt(closedResult.expected_cash_cents / minorFactor)}</Ltr>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-muted-foreground">{t('countedCash')}</span>
+                  <span className="font-semibold text-foreground">
+                    <Ltr>{fmt(closedResult.counted_cash_cents / minorFactor)}</Ltr>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between border-t border-border pt-2">
+                  <span className="text-muted-foreground">{t('variance')}</span>
+                  <span
+                    className={`font-semibold ${
+                      closedResult.variance_cents === 0
+                        ? 'text-foreground'
+                        : closedResult.variance_cents < 0
+                          ? 'text-red-600 dark:text-red-400'
+                          : 'text-amber-600 dark:text-amber-400'
+                    }`}
+                  >
+                    <Ltr>{fmt(closedResult.variance_cents / minorFactor)}</Ltr>
+                  </span>
+                </div>
               </div>
             </div>
           )}

@@ -10691,6 +10691,145 @@ export const MIGRATIONS: { version: number; name: string; up: () => void }[] = [
       insertSettingIfMissing('telegram_last_error', '');
     },
   },
+  {
+    version: 130,
+    name: 'add_manual_business_days',
+    up: () => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS business_days (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          day_number INTEGER NOT NULL UNIQUE,
+          status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'closed')),
+          opened_by TEXT NOT NULL REFERENCES users(id),
+          opened_by_name TEXT NOT NULL DEFAULT '',
+          opened_at TEXT NOT NULL,
+          opening_float_cents INTEGER NOT NULL DEFAULT 0 CHECK (opening_float_cents >= 0),
+          closed_by TEXT REFERENCES users(id),
+          closed_by_name TEXT,
+          closed_at TEXT,
+          closure_id INTEGER REFERENCES cash_closures(id),
+          notes TEXT
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS business_days_one_open
+          ON business_days(status) WHERE status = 'open';
+      `);
+      if (!getColumns(db, 'cash_sessions').includes('business_day_id')) {
+        db.exec(
+          `ALTER TABLE cash_sessions ADD COLUMN business_day_id INTEGER REFERENCES business_days(id)`,
+        );
+      }
+      if (!getColumns(db, 'cash_closures').includes('business_day_id')) {
+        db.exec(
+          `ALTER TABLE cash_closures ADD COLUMN business_day_id INTEGER REFERENCES business_days(id)`,
+        );
+      }
+      db.exec(`
+        DROP INDEX IF EXISTS cash_closures_one_day;
+        CREATE UNIQUE INDEX IF NOT EXISTS cash_closures_one_day
+          ON cash_closures(business_date) WHERE scope = 'day' AND business_day_id IS NULL;
+        CREATE UNIQUE INDEX IF NOT EXISTS cash_closures_one_business_day
+          ON cash_closures(business_day_id) WHERE scope = 'day' AND business_day_id IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: 131,
+    name: 'fractional_bill_items_and_dead_telegram_outbox',
+    up: () => {
+      db.exec(`
+        CREATE TABLE bill_items_v131 (
+          bill_id INTEGER NOT NULL,
+          order_item_id INTEGER NOT NULL,
+          quantity REAL NOT NULL CHECK (quantity > 0),
+          PRIMARY KEY (bill_id, order_item_id),
+          FOREIGN KEY (bill_id) REFERENCES bills(id) ON DELETE CASCADE,
+          FOREIGN KEY (order_item_id) REFERENCES order_items(id)
+        );
+        INSERT INTO bill_items_v131 (bill_id, order_item_id, quantity)
+        SELECT bill_id, order_item_id, CAST(quantity AS REAL)
+        FROM bill_items;
+        DROP TABLE bill_items;
+        ALTER TABLE bill_items_v131 RENAME TO bill_items;
+        CREATE INDEX IF NOT EXISTS idx_bill_items_order_item ON bill_items(order_item_id);
+
+        CREATE TRIGGER IF NOT EXISTS trg_sb_sync_bill_items_ins
+        AFTER INSERT ON bill_items
+        WHEN EXISTS (SELECT 1 FROM settings WHERE key = 'supabase_sync_enabled' AND value = '1')
+        BEGIN
+          INSERT INTO supabase_sync_outbox (entity_type, entity_id, op, status, attempt_count, change_seq, next_attempt_at, last_error, created_at, updated_at)
+          VALUES ('bill_items', CAST(NEW.bill_id AS TEXT) || ':' || CAST(NEW.order_item_id AS TEXT), 'upsert', 'pending', 0, 1, NULL, NULL, strftime('%Y-%m-%d %H:%M:%f', 'now'), strftime('%Y-%m-%d %H:%M:%f', 'now'))
+          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+            op = excluded.op,
+            status = 'pending',
+            attempt_count = 0,
+            change_seq = supabase_sync_outbox.change_seq + 1,
+            next_attempt_at = NULL,
+            last_error = NULL,
+            updated_at = excluded.updated_at;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_sb_sync_bill_items_upd
+        AFTER UPDATE ON bill_items
+        WHEN EXISTS (SELECT 1 FROM settings WHERE key = 'supabase_sync_enabled' AND value = '1')
+        BEGIN
+          INSERT INTO supabase_sync_outbox (entity_type, entity_id, op, status, attempt_count, change_seq, next_attempt_at, last_error, created_at, updated_at)
+          VALUES ('bill_items', CAST(NEW.bill_id AS TEXT) || ':' || CAST(NEW.order_item_id AS TEXT), 'upsert', 'pending', 0, 1, NULL, NULL, strftime('%Y-%m-%d %H:%M:%f', 'now'), strftime('%Y-%m-%d %H:%M:%f', 'now'))
+          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+            op = excluded.op,
+            status = 'pending',
+            attempt_count = 0,
+            change_seq = supabase_sync_outbox.change_seq + 1,
+            next_attempt_at = NULL,
+            last_error = NULL,
+            updated_at = excluded.updated_at;
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_sb_sync_bill_items_del
+        AFTER DELETE ON bill_items
+        WHEN EXISTS (SELECT 1 FROM settings WHERE key = 'supabase_sync_enabled' AND value = '1')
+        BEGIN
+          INSERT INTO supabase_sync_outbox (entity_type, entity_id, op, status, attempt_count, change_seq, next_attempt_at, last_error, created_at, updated_at)
+          VALUES ('bill_items', CAST(OLD.bill_id AS TEXT) || ':' || CAST(OLD.order_item_id AS TEXT), 'delete', 'pending', 0, 1, NULL, NULL, strftime('%Y-%m-%d %H:%M:%f', 'now'), strftime('%Y-%m-%d %H:%M:%f', 'now'))
+          ON CONFLICT(entity_type, entity_id) DO UPDATE SET
+            op = excluded.op,
+            status = 'pending',
+            attempt_count = 0,
+            change_seq = supabase_sync_outbox.change_seq + 1,
+            next_attempt_at = NULL,
+            last_error = NULL,
+            updated_at = excluded.updated_at;
+        END;
+
+        CREATE TABLE telegram_notification_outbox_v131 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          event_key TEXT NOT NULL UNIQUE,
+          event_type TEXT NOT NULL,
+          order_id INTEGER DEFAULT NULL,
+          order_number TEXT DEFAULT NULL,
+          payload_json TEXT NOT NULL,
+          message_text TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'failed', 'dead')),
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at TEXT DEFAULT NULL,
+          last_error TEXT DEFAULT NULL,
+          created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),
+          updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now'))
+        );
+        INSERT INTO telegram_notification_outbox_v131 (
+          id, event_key, event_type, order_id, order_number, payload_json, message_text,
+          status, attempt_count, next_attempt_at, last_error, created_at, updated_at
+        )
+        SELECT
+          id, event_key, event_type, order_id, order_number, payload_json, message_text,
+          status, attempt_count, next_attempt_at, last_error, created_at, updated_at
+        FROM telegram_notification_outbox;
+        DROP TABLE telegram_notification_outbox;
+        ALTER TABLE telegram_notification_outbox_v131 RENAME TO telegram_notification_outbox;
+        CREATE INDEX IF NOT EXISTS idx_telegram_notification_outbox_pending
+          ON telegram_notification_outbox(status, next_attempt_at, id);
+      `);
+    },
+  },
 ];
 
 export function backfillWhatsAppMessageAttempts(

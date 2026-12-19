@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, RefreshCw } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { fetchAllRows } from '@/lib/supabase/paginate';
 import { usePortal } from '@/components/PortalContext';
 import { useLang } from '@/lib/i18n';
 import { currentBusinessDate, shiftBusinessDate } from '@/lib/business-date';
@@ -38,25 +39,40 @@ export default function ExpensesPage() {
     const to = toDate >= fromDate ? toDate : fromDate;
 
     const [expRes, payRes, staffRes] = await Promise.all([
-      supabase
-        .from('pos_expenses')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('incurred_on', from)
-        .lte('incurred_on', to)
-        .order('incurred_on', { ascending: false }),
-      supabase
-        .from('pos_expense_payments')
-        .select('*')
-        .eq('store_id', storeId)
-        .gte('business_date', from)
-        .lte('business_date', to),
-      supabase.from('pos_staff').select('*').eq('store_id', storeId),
+      fetchAllRows<ExpenseRow>((from, to) =>
+        supabase
+          .from('pos_expenses')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('incurred_on', fromDate <= toDate ? fromDate : toDate)
+          .lte('incurred_on', toDate >= fromDate ? toDate : fromDate)
+          .order('incurred_on', { ascending: false })
+          .order('id', { ascending: false })
+          .range(from, to),
+      ),
+      fetchAllRows<ExpensePaymentRow>((from, to) =>
+        supabase
+          .from('pos_expense_payments')
+          .select('*')
+          .eq('store_id', storeId)
+          .gte('business_date', from)
+          .lte('business_date', to)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<StaffRow>((from, to) =>
+        supabase
+          .from('pos_staff')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
-    setExpenses((expRes.data ?? []) as ExpenseRow[]);
-    setPayments((payRes.data ?? []) as ExpensePaymentRow[]);
-    setStaff((staffRes.data ?? []) as StaffRow[]);
+    setExpenses(expRes.data);
+    setPayments(payRes.data);
+    setStaff(staffRes.data);
     setLoading(false);
   }, [activeStore, fromDate, toDate, supabase]);
 

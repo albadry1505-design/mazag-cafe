@@ -95,11 +95,17 @@ export function paymentMethodBreakdown(
       LEFT JOIN orders o ON o.id = b.order_id
       WHERE (? = 0 OR COALESCE(o.status, '') != 'cancelled')
     )
-    SELECT COALESCE(pm.name, normalized.method) AS method, COUNT(*) AS count,
+    SELECT
+      CASE
+        WHEN lower(trim(COALESCE(pm.name, normalized.method))) IN ('cash', 'card', 'wallet')
+          THEN lower(trim(COALESCE(pm.name, normalized.method)))
+        ELSE COALESCE(NULLIF(trim(MIN(COALESCE(pm.name, normalized.method))), ''), 'unknown')
+      END AS method,
+      COUNT(*) AS count,
       COALESCE(SUM(CASE WHEN typeof(amount) IN ('integer', 'real') THEN amount ELSE 0 END), 0) AS total
     FROM normalized LEFT JOIN payment_methods pm ON pm.id = normalized.payment_method_id
     WHERE payment_time >= datetime(?) AND payment_time < datetime(?)
-    GROUP BY COALESCE(pm.name, normalized.method)
+    GROUP BY lower(trim(COALESCE(pm.name, normalized.method)))
     ORDER BY total DESC
   `,
     )

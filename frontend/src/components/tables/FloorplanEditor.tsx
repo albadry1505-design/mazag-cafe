@@ -3,6 +3,7 @@
 // Floorplan canvas editor: drag tables and persist X/Y coordinates per floor as percentages.
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { AxiosInstance } from 'axios';
 import api from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import toast from 'react-hot-toast';
@@ -209,6 +210,9 @@ export default function FloorplanEditor({
   canManage = false,
   tables,
   ordersByTable,
+  apiClient,
+  selectedTableId,
+  onSelectTable,
   onSaved,
   onReserve,
   onViewOrder,
@@ -218,11 +222,16 @@ export default function FloorplanEditor({
   canManage?: boolean;
   tables: Table[];
   ordersByTable?: Map<string, Order[]>;
+  apiClient?: AxiosInstance;
+  selectedTableId?: string | null;
+  onSelectTable?: (tb: Table) => void;
   onSaved?: () => void;
   onReserve?: (tb: Table) => void;
   onViewOrder?: (tb: Table) => void;
   onMoveTable?: (tb: Table) => void;
 }) {
+  const client = apiClient || api;
+  const basePath = client.defaults && !client.defaults.baseURL?.endsWith('/api') ? '/api' : '';
   const edit = mode === 'edit' && canManage;
   const t = useTranslations('tables');
   const tCommon = useTranslations('common');
@@ -521,8 +530,14 @@ export default function FloorplanEditor({
   };
 
   const canOpenActionSheet = (tb: Table) =>
-    canManage || (tb.status === 'occupied' && (!!onViewOrder || !!onMoveTable));
+    Boolean(onSelectTable && !edit) ||
+    canManage ||
+    (tb.status === 'occupied' && (!!onViewOrder || !!onMoveTable));
   const openActionSheet = (tb: Table) => {
+    if (onSelectTable && !edit) {
+      onSelectTable(tb);
+      return;
+    }
     if (canOpenActionSheet(tb)) setActionTable(tb);
   };
 
@@ -603,7 +618,7 @@ export default function FloorplanEditor({
             positionUpdate = { position_x: null, position_y: null };
           }
         }
-        await api.put(`/tables/${editingId}`, {
+        await client.put(`${basePath}/tables/${editingId}`, {
           number: name,
           capacity,
           floor: floor || null,
@@ -635,7 +650,7 @@ export default function FloorplanEditor({
           position_x = pos.x;
           position_y = pos.y;
         }
-        await api.post('/tables', {
+        await client.post(`${basePath}/tables`, {
           number: name,
           capacity,
           floor: floor || null,
@@ -696,7 +711,7 @@ export default function FloorplanEditor({
     setFloorActionSaving(true);
     try {
       const { from } = floorRenameOpen;
-      await api.patch(`/tables/floors/${encodeURIComponent(from)}`, { newName: target });
+      await client.patch(`${basePath}/tables/floors/${encodeURIComponent(from)}`, { newName: target });
       toast.success(t('floorRenamed'), { position: 'top-center' });
       setFloorRenameOpen(null);
       setActiveFloor(target);
@@ -713,7 +728,7 @@ export default function FloorplanEditor({
     if (!floorDeleteTarget) return;
     setFloorActionSaving(true);
     try {
-      await api.delete(`/tables/floors/${encodeURIComponent(floorDeleteTarget)}`);
+      await client.delete(`${basePath}/tables/floors/${encodeURIComponent(floorDeleteTarget)}`);
       toast.success(t('floorDeleted'), { position: 'top-center' });
       const target = floorDeleteTarget;
       setFloorDeleteTarget(null);
@@ -754,10 +769,18 @@ export default function FloorplanEditor({
     const chairs = chairPoints(tb.capacity, w, h, round);
     const reservedName = tb.status === 'reserved' ? tb.reservation_customer_name : null;
     const activeOrder = activeOrderOf(tb);
+    const hasReadyItem = Boolean(activeOrder?.items?.some((it) => it.status === 'ready'));
+    const isSelected = Boolean(selectedTableId && tb.id === selectedTableId);
     const seatedAt = tb.seated_at || activeOrder?.created_at;
 
     return (
       <div className="relative" data-seats={tb.capacity} style={{ width: w, height: h }}>
+        {hasReadyItem && (
+          <span
+            aria-hidden="true"
+            className="absolute -top-1.5 -end-1.5 z-10 h-3.5 w-3.5 rounded-full border-2 border-card bg-emerald-500 shadow"
+          />
+        )}
         {chairs.map((c, i) => (
           <span
             key={i}
@@ -770,7 +793,7 @@ export default function FloorplanEditor({
         <div
           className={`flex h-full w-full flex-col items-center justify-center gap-0.5 bg-card px-1 ${
             round ? 'rounded-full' : 'rounded-xl'
-          } border-[3px] ${statusRing[tb.status]} ${dragging ? 'shadow-2xl' : 'shadow-md'}`}
+          } border-[3px] ${statusRing[tb.status]} ${isSelected ? 'ring-2 ring-brand ring-offset-1 ring-offset-background' : ''} ${dragging ? 'shadow-2xl' : 'shadow-md'}`}
         >
           <span
             className={`max-w-full truncate font-bold leading-tight text-foreground ${scale < 1 ? 'text-[9px]' : 'text-[13px]'}`}
@@ -811,7 +834,7 @@ export default function FloorplanEditor({
 
   const setTableStatus = async (tb: Table, status: Table['status']) => {
     try {
-      await api.patch(`/tables/${tb.id}/status`, { status });
+      await client.patch(`${basePath}/tables/${tb.id}/status`, { status });
       toast.success(t(TABLE_STATUS_LABEL_KEYS[status]), { position: 'top-center' });
       setActionTable(null);
       onSaved?.();
@@ -1713,7 +1736,7 @@ export default function FloorplanEditor({
     if (changed.length === 0) return;
     setSaving(true);
     try {
-      await api.patch('/tables/positions', {
+      await client.patch(`${basePath}/tables/positions`, {
         positions: changed.map(([id, p]) => ({
           id,
           position_x: p ? p.x : null,

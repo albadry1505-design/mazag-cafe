@@ -451,8 +451,10 @@ const ENTITY_SPECS: Record<string, EntitySpec> = {
     sanitize: (r, storeId, syncedAt) => {
       const billId = toInt(r.bill_id);
       const orderItemId = toInt(r.order_item_id);
-      const quantity = toInt(r.quantity, 1);
-      if (billId === null || orderItemId === null || quantity === null) return null;
+      const rawQty = toNumber(r.quantity);
+      if (billId === null || orderItemId === null || rawQty === null || rawQty <= 0) return null;
+      const quantity = Math.round(rawQty * 10000) / 10000;
+      if (quantity <= 0) return null;
       return {
         store_id: storeId,
         bill_id: billId,
@@ -772,23 +774,38 @@ Deno.serve(async (req: Request) => {
 
   // Group upserts by table (deduping within batch so last mutation wins per key) and collect deletes.
   const upsertsByEntity = new Map<string, Map<string, Record<string, unknown>>>();
-  const deletes: Array<{ spec: EntitySpec; entityId: string }> = [];
+  const deletes: Array<{ spec: EntitySpec; entityId: string; outboxId: number | null }> = [];
   const appliedIds: number[] = [];
+  const rejectedIds: number[] = [];
 
   for (const item of mutations) {
     const spec = ENTITY_SPECS[item.entity_type];
-    if (typeof item.outbox_id === 'number' && Number.isInteger(item.outbox_id)) {
-      appliedIds.push(item.outbox_id);
+    const outboxId =
+      typeof item.outbox_id === 'number' && Number.isInteger(item.outbox_id)
+        ? item.outbox_id
+        : null;
+    if (!spec) {
+      if (outboxId !== null) rejectedIds.push(outboxId);
+      continue;
     }
     if (item.op === 'delete') {
-      deletes.push({ spec, entityId: String(item.entity_id ?? '') });
+      const entityId = String(item.entity_id ?? '').trim();
+      if (!entityId) {
+        if (outboxId !== null) rejectedIds.push(outboxId);
+        continue;
+      }
+      deletes.push({ spec, entityId, outboxId });
       continue;
     }
     if (!item.row || typeof item.row !== 'object' || Array.isArray(item.row)) {
+      if (outboxId !== null) rejectedIds.push(outboxId);
       continue;
     }
     const sanitized = spec.sanitize(item.row, storeId, serverTime);
-    if (!sanitized) continue;
+    if (!sanitized) {
+      if (outboxId !== null) rejectedIds.push(outboxId);
+      continue;
+    }
 
     let entityMap = upsertsByEntity.get(item.entity_type);
     if (!entityMap) {
@@ -796,6 +813,7 @@ Deno.serve(async (req: Request) => {
       upsertsByEntity.set(item.entity_type, entityMap);
     }
     entityMap.set(String(item.entity_id), sanitized);
+    if (outboxId !== null) appliedIds.push(outboxId);
   }
 
   for (const [entityType, entityMap] of upsertsByEntity.entries()) {
@@ -827,6 +845,9 @@ Deno.serve(async (req: Request) => {
           console.error(`[pos-sync-ingest] Delete failed for ${del.spec.table}:`, error);
           return jsonResponse({ error: `Failed to delete ${del.spec.table}: ${error.message}` }, 500);
         }
+        if (del.outboxId !== null) appliedIds.push(del.outboxId);
+      } else if (del.outboxId !== null) {
+        rejectedIds.push(del.outboxId);
       }
     } else if (del.spec.idKind === 'bigint') {
       const id = toInt(del.entityId);
@@ -840,6 +861,9 @@ Deno.serve(async (req: Request) => {
           console.error(`[pos-sync-ingest] Delete failed for ${del.spec.table}:`, error);
           return jsonResponse({ error: `Failed to delete ${del.spec.table}: ${error.message}` }, 500);
         }
+        if (del.outboxId !== null) appliedIds.push(del.outboxId);
+      } else if (del.outboxId !== null) {
+        rejectedIds.push(del.outboxId);
       }
     } else {
       if (del.entityId) {
@@ -852,6 +876,9 @@ Deno.serve(async (req: Request) => {
           console.error(`[pos-sync-ingest] Delete failed for ${del.spec.table}:`, error);
           return jsonResponse({ error: `Failed to delete ${del.spec.table}: ${error.message}` }, 500);
         }
+        if (del.outboxId !== null) appliedIds.push(del.outboxId);
+      } else if (del.outboxId !== null) {
+        rejectedIds.push(del.outboxId);
       }
     }
   }
@@ -891,7 +918,9 @@ Deno.serve(async (req: Request) => {
     const timezone = toNullableText(profile.timezone);
     if (timezone !== null) storePatch.timezone = timezone;
     const dayStart = toNullableText(profile.business_day_start_time);
-    if (dayStart !== null) storePatch.business_day_start_time = dayStart;
+    if (dayStart !== null && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(dayStart)) {
+      storePatch.business_day_start_time = dayStart;
+    }
     if (profile.service_model !== undefined) {
       storePatch.service_model = toNullableText(profile.service_model);
     }
@@ -909,6 +938,7 @@ Deno.serve(async (req: Request) => {
   return jsonResponse({
     ok: true,
     applied_ids: appliedIds,
+    rejected_ids: rejectedIds,
     server_time: serverTime,
   });
 });

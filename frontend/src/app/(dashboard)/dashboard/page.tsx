@@ -12,6 +12,7 @@ import {
   ArrowUpRight,
   Banknote,
   BarChart3,
+  CheckCircle2,
   ChefHat,
   ChevronDown,
   ClipboardList,
@@ -22,6 +23,7 @@ import {
   Hourglass,
   LayoutGrid,
   Lock,
+  LockOpen,
   MessageCircle,
   Minus,
   ReceiptText,
@@ -36,7 +38,18 @@ import {
 import { useTranslations, useLocale, type AppConfig } from 'use-intl';
 import { Ltr } from '@/components/layout/Ltr';
 import { CashCloseModal } from '@/components/dashboard/CashCloseModal';
-import { useCashClose } from '@/hooks/useCashClose';
+import { BusinessDayModal } from '@/components/dashboard/BusinessDayModal';
+import { ShiftOpenModal } from '@/components/dashboard/ShiftOpenModal';
+import { ShiftCloseModal } from '@/components/dashboard/ShiftCloseModal';
+import { DayShiftsBreakdown } from '@/components/dashboard/DayShiftsBreakdown';
+import {
+  useCashClose,
+  type DayShiftDetail,
+  type DayShiftsSummary,
+} from '@/hooks/useCashClose';
+import { useBusinessDay } from '@/hooks/useBusinessDay';
+import { useCashSession } from '@/hooks/useCashSession';
+import { getCurrencyMinorUnitFactor } from '@/lib/countries';
 import toast from 'react-hot-toast';
 import { useFormatCurrency } from '@/hooks/useFormatCurrency';
 import { useFormatDate } from '@/hooks/useFormatDate';
@@ -455,6 +468,111 @@ export default function DashboardPage() {
   // only opens it and mounts it.
   const cashClose = useCashClose();
   const { openCloseModal } = cashClose;
+  const businessDay = useBusinessDay();
+  const { openModal: openBusinessDayModal } = businessDay;
+  const shiftSession = useCashSession();
+  const { refresh: refreshShiftSession } = shiftSession;
+  const canUseShift =
+    tenantCan(currentTenant, 'cash.shifts.open') ||
+    tenantCan(currentTenant, 'cash.shifts.close');
+  const canCloseDay = tenantCan(currentTenant, 'cash.day-close');
+  const minorFactor = getCurrencyMinorUnitFactor(currentTenant?.currency || '');
+  const [dayShiftsState, setDayShiftsState] = useState<{
+    businessDate: string;
+    dayClosed: boolean;
+    dayZNumber: number | null;
+    shifts: DayShiftDetail[];
+    summary: DayShiftsSummary | null;
+  }>({
+    businessDate: selectedDate,
+    dayClosed: false,
+    dayZNumber: null,
+    shifts: [],
+    summary: null,
+  });
+  const [printingShiftClosureId, setPrintingShiftClosureId] = useState<number | null>(null);
+  const [daySummaryTick, setDaySummaryTick] = useState(0);
+
+  const effectiveCloseDate = periodMode === 'day' ? selectedDate : cashClose.todayLocal;
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .get('/cash-sessions/day-summary', { params: { date: effectiveCloseDate } })
+      .then((res) => {
+        if (cancelled) return;
+        setDayShiftsState({
+          businessDate: res.data?.business_date || effectiveCloseDate,
+          dayClosed: Boolean(res.data?.day_closed),
+          dayZNumber: res.data?.day_z_number ?? null,
+          shifts: Array.isArray(res.data?.shifts) ? res.data.shifts : [],
+          summary: res.data?.summary ?? null,
+        });
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setDayShiftsState({
+          businessDate: effectiveCloseDate,
+          dayClosed: false,
+          dayZNumber: null,
+          shifts: [],
+          summary: null,
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCloseDate, daySummaryTick]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handleRefresh = () => {
+      setDaySummaryTick((n) => n + 1);
+      void refreshShiftSession();
+    };
+    window.addEventListener('flo-shift-changed', handleRefresh);
+    window.addEventListener('flo-day-closed', handleRefresh);
+    return () => {
+      window.removeEventListener('flo-shift-changed', handleRefresh);
+      window.removeEventListener('flo-day-closed', handleRefresh);
+    };
+  }, [refreshShiftSession]);
+
+  const handleOpenOrCloseShiftFromDashboard = async () => {
+    const result = await shiftSession.refresh();
+    if (result.status !== 'ok') return;
+    if (result.error) {
+      toast.error(result.error || shiftSession.shiftLoadFailedMessage);
+      return;
+    }
+    if (result.session || result.openSessions.length > 0) {
+      shiftSession.setCloseModalOpen(true);
+    } else {
+      shiftSession.setOpenModalOpen(true);
+    }
+  };
+
+  const handleCloseSpecificShift = async (sessionId: number) => {
+    const result = await shiftSession.refresh();
+    if (result.status !== 'ok') return;
+    if (result.error) {
+      toast.error(result.error || shiftSession.shiftLoadFailedMessage);
+      return;
+    }
+    shiftSession.setSelectedSessionId(sessionId);
+    shiftSession.setCloseModalOpen(true);
+  };
+
+  const handlePrintShiftClosure = async (closureId: number) => {
+    setPrintingShiftClosureId(closureId);
+    try {
+      await shiftSession.printClosure(closureId, true);
+    } finally {
+      setPrintingShiftClosureId(null);
+    }
+  };
+
+  const hasAnyOpenShift = Boolean(shiftSession.session) || shiftSession.openSessions.length > 0;
   const cashCloseAction = searchParams.get('action');
   const requestedCashCloseView = searchParams.get('view');
   const cashCloseView =
@@ -462,10 +580,15 @@ export default function DashboardPage() {
       ? requestedCashCloseView
       : null;
   useEffect(() => {
+    if (cashCloseAction === 'business-day') {
+      void openBusinessDayModal();
+      router.replace('/dashboard', { scroll: false });
+      return;
+    }
     if (cashCloseAction !== 'cash-close') return;
     openCloseModal(cashCloseView);
     router.replace('/dashboard', { scroll: false });
-  }, [cashCloseAction, cashCloseView, openCloseModal, router]);
+  }, [cashCloseAction, cashCloseView, openBusinessDayModal, openCloseModal, router]);
 
   const exportDailySales = async (format: 'xlsx' | 'csv' | 'pdf', businessDate?: string) => {
     if (isExporting) return;
@@ -898,13 +1021,42 @@ export default function DashboardPage() {
 
           <span className="mx-1 hidden h-7 w-px bg-border xl:block" aria-hidden="true" />
 
+          {canUseShift && (
+            <Button
+              type="button"
+              variant={hasAnyOpenShift ? 'outline' : 'outline'}
+              disabled={shiftSession.loading}
+              onClick={() => void handleOpenOrCloseShiftFromDashboard()}
+              data-testid="dashboard-shift-action-btn"
+              className={`h-10 rounded-xl px-4 shadow-sm ${
+                hasAnyOpenShift
+                  ? 'border-emerald-500/60 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70'
+                  : 'bg-card text-foreground'
+              }`}
+            >
+              {hasAnyOpenShift ? <Lock size={14} /> : <LockOpen size={14} />}
+              {hasAnyOpenShift
+                ? shiftSession.openSessions.length > 1
+                  ? `${t('closeShiftSession')} (${shiftSession.openSessions.length})`
+                  : t('closeShiftSession')
+                : t('openShift')}
+            </Button>
+          )}
           <Button
             type="button"
-            onClick={() => cashClose.openCloseModal()}
-            className="h-10 rounded-xl bg-brand px-4 text-white shadow-sm hover:bg-brand-hover"
+            onClick={() => void businessDay.openModal()}
+            disabled={businessDay.loading}
+            data-testid="dashboard-day-close-btn"
+            className={`h-10 rounded-xl px-4 shadow-sm ${
+              businessDay.currentDay
+                ? 'bg-brand text-white hover:bg-brand-hover'
+                : 'border border-emerald-600/40 bg-emerald-600 text-white hover:bg-emerald-700'
+            }`}
           >
-            <Lock size={14} />
-            {t('closeShift')}
+            {businessDay.currentDay ? <Lock size={14} /> : <LockOpen size={14} />}
+            {businessDay.currentDay
+              ? t('closeBusinessDayAction', { number: businessDay.currentDay.day_number })
+              : t('openBusinessDay')}
           </Button>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -960,12 +1112,23 @@ export default function DashboardPage() {
 
       <CashCloseModal
         model={cashClose}
+        onCloseBlockingShift={
+          canUseShift ? (sessionId) => void handleCloseSpecificShift(sessionId) : undefined
+        }
         dailySalesExport={
           tenantCan(currentTenant, 'reports.daily-sales.export')
             ? { busy: isExporting, exportPdf: (date) => void exportDailySales('pdf', date) }
             : undefined
         }
       />
+      <BusinessDayModal
+        model={businessDay}
+        onCloseBlockingShift={
+          canUseShift ? (sessionId) => void handleCloseSpecificShift(sessionId) : undefined
+        }
+      />
+      <ShiftOpenModal model={shiftSession} />
+      <ShiftCloseModal model={shiftSession} />
       <SendWhatsAppReportModal
         open={dailySalesWhatsAppOpen}
         country={currentTenant?.country ?? ''}
@@ -1018,6 +1181,120 @@ export default function DashboardPage() {
               </Link>
             ))}
           </div>
+
+          {periodMode === 'day' &&
+            (businessDay.currentDay ||
+              dayShiftsState.shifts.length > 0 ||
+              dayShiftsState.dayClosed) && (
+              <div className="mt-5 space-y-2">
+                {businessDay.currentDay ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-brand/30 bg-brand/5 px-4 py-2.5 text-sm text-foreground">
+                    <div className="flex items-center gap-2 font-medium">
+                      <LockOpen size={16} className="text-brand" />
+                      <span>
+                        {t('businessDayOpenBadge', { number: businessDay.currentDay.day_number })}
+                      </span>
+                      <span className="text-xs text-muted-foreground">
+                        ({businessDay.currentDay.opened_by_name})
+                      </span>
+                    </div>
+                    {canCloseDay && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8"
+                        onClick={() => void businessDay.openModal('close')}
+                      >
+                        <Lock size={13} />
+                        {t('closeBusinessDayAction', { number: businessDay.currentDay.day_number })}
+                      </Button>
+                    )}
+                  </div>
+                ) : (
+                  dayShiftsState.dayClosed && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-2.5 text-sm text-emerald-800 dark:text-emerald-200">
+                      <div className="flex items-center gap-2 font-medium">
+                        <CheckCircle2 size={16} className="text-emerald-600 dark:text-emerald-400" />
+                        <span>
+                          {t('dayClosedSuccessBanner', {
+                            zNumber: dayShiftsState.dayZNumber ?? '',
+                          })}
+                        </span>
+                      </div>
+                      {canCloseDay && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          className="h-8 border-emerald-400 bg-white/80 dark:bg-emerald-950/60"
+                          onClick={() => void businessDay.openModal('open')}
+                        >
+                          <LockOpen size={13} />
+                          {t('openBusinessDay')}
+                        </Button>
+                      )}
+                    </div>
+                  )
+                )}
+                {(businessDay.currentDay?.dayShifts?.length ?? dayShiftsState.shifts.length) > 0 && (
+                  <DayShiftsBreakdown
+                    shifts={
+                      businessDay.currentDay
+                        ? businessDay.currentDay.dayShifts
+                        : dayShiftsState.shifts
+                    }
+                    summary={
+                      businessDay.currentDay
+                        ? businessDay.currentDay.dayShiftsSummary
+                        : dayShiftsState.summary
+                    }
+                    minorFactor={minorFactor}
+                    fmt={fmt}
+                    onCloseOpenShift={
+                      canUseShift
+                        ? (sessionId) => void handleCloseSpecificShift(sessionId)
+                        : undefined
+                    }
+                    onPrintShiftClosure={(closureId) => void handlePrintShiftClosure(closureId)}
+                    printingShiftClosureId={printingShiftClosureId}
+                    labels={{
+                      title: t('dayShiftsTitle', {
+                        count: businessDay.currentDay
+                          ? businessDay.currentDay.dayShifts.length
+                          : dayShiftsState.shifts.length,
+                      }),
+                      subtitle: t('dayShiftsSubtitle'),
+                      empty: t('dayShiftsEmpty'),
+                      aggregatedTotal: t('dayShiftsAggregatedTotal', {
+                        count: businessDay.currentDay
+                          ? businessDay.currentDay.dayShifts.length
+                          : dayShiftsState.shifts.length,
+                      }),
+                      shiftNumber: (num) => t('shiftNumberLabel', { number: num }),
+                      statusOpen: t('shiftStatusOpen'),
+                      statusClosed: t('shiftStatusClosed'),
+                      openedBy: (name) => t('shiftOpenedBy', { name }),
+                      closedBy: (name) => t('shiftClosedBy', { name }),
+                      sales: t('shiftDetailsSales'),
+                      net: t('shiftDetailsNet'),
+                      bills: t('shiftDetailsBills'),
+                      refunds: t('shiftDetailsRefunds'),
+                      openingFloat: t('shiftDetailsFloat'),
+                      expectedCash: t('shiftDetailsExpected'),
+                      countedCash: t('shiftDetailsCounted'),
+                      variance: t('shiftDetailsVariance'),
+                      payments: t('ticketSectionPayments'),
+                      payIn: t('payIn'),
+                      payOut: t('payOut'),
+                      safeDrop: t('safeDrop'),
+                      closeShiftNow: t('closeOpenShiftNow'),
+                      printZ: t('reprintZ'),
+                    }}
+                  />
+                )}
+              </div>
+            )}
 
           {secondaryMetrics.length > 0 && (
             <div className="mt-5 grid grid-cols-1 overflow-hidden rounded-2xl border border-border bg-card shadow-sm sm:grid-cols-3">

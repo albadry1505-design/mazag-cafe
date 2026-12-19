@@ -11,6 +11,7 @@ import {
 } from '../db';
 import { formatMoney, resolveRegionalSnapshot } from '../countries';
 import { assertOnlineAllowed, getOfflineModeAbortSignal, isOfflineMode } from './offline-mode';
+import { decryptSecret, encryptSecret } from '../security/safe-secret';
 
 const DEFAULT_TELEGRAM_API_BASE = 'https://api.telegram.org';
 const FLUSH_INTERVAL_MS = 10_000;
@@ -18,13 +19,24 @@ const REQUEST_TIMEOUT_MS = 10_000;
 const BATCH_SIZE = 20;
 const BASE_BACKOFF_MS = 5_000;
 const MAX_BACKOFF_MS = 60_000;
+const MAX_RETRY_ATTEMPTS = 10;
 const DELAYED_DELIVERY_THRESHOLD_MS = 60_000;
 const MAX_TELEGRAM_MESSAGE_CHARS = 4096;
 const MAX_DISPLAYED_ITEMS = 15;
 
+function isPermanentRowTelegramError(httpStatus: number | undefined): boolean {
+  return httpStatus === 400 || httpStatus === 413 || httpStatus === 414 || httpStatus === 422;
+}
+
+function truncateRawText(value: string, maxLen: number): string {
+  const text = String(value ?? '');
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 3) return text.slice(0, maxLen);
+  return `${text.slice(0, maxLen - 3)}...`;
+}
+
 const BOT_TOKEN_RE = /^\d{5,20}:[A-Za-z0-9_-]{20,}$/;
 const CHAT_ID_RE = /^-?\d{5,20}$|^@[A-Za-z][A-Za-z0-9_]{3,31}$/;
-const ENCRYPTED_PREFIX = 'enc:v1:';
 const DELAYED_SUFFIX = '\n⏳ <i>(تم الإرسال بعد عودة الاتصال بالإنترنت)</i>';
 const ONGOING_ORDER_STATUSES = new Set(['pending', 'preparing', 'ready', 'served']);
 
@@ -37,59 +49,6 @@ export function setTelegramApiBaseUrlForTests(url: string | null): void {
 
 function getTelegramApiBaseUrl(): string {
   return telegramApiBaseOverride || DEFAULT_TELEGRAM_API_BASE;
-}
-
-interface SafeStorageLike {
-  isEncryptionAvailable?: () => boolean;
-  encryptString?: (value: string) => Buffer;
-  decryptString?: (value: Buffer) => string;
-}
-
-function getElectronSafeStorage(): SafeStorageLike | null {
-  try {
-    const electronModule = require('electron') as { safeStorage?: SafeStorageLike } | undefined;
-    const storage = electronModule?.safeStorage;
-    if (
-      storage &&
-      typeof storage.isEncryptionAvailable === 'function' &&
-      storage.isEncryptionAvailable() &&
-      typeof storage.encryptString === 'function' &&
-      typeof storage.decryptString === 'function'
-    ) {
-      return storage;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function encryptBotToken(plain: string): string {
-  const trimmed = plain.trim();
-  if (!trimmed) return '';
-  const storage = getElectronSafeStorage();
-  if (!storage?.encryptString) return trimmed;
-  const encrypted = storage.encryptString(trimmed);
-  return `${ENCRYPTED_PREFIX}${encrypted.toString('base64')}`;
-}
-
-function decryptBotToken(stored: string): { token: string; unreadable: boolean } {
-  const trimmed = (stored || '').trim();
-  if (!trimmed) return { token: '', unreadable: false };
-  if (!trimmed.startsWith(ENCRYPTED_PREFIX)) {
-    return { token: trimmed, unreadable: false };
-  }
-  const storage = getElectronSafeStorage();
-  if (!storage?.decryptString) {
-    return { token: '', unreadable: true };
-  }
-  try {
-    const payload = Buffer.from(trimmed.slice(ENCRYPTED_PREFIX.length), 'base64');
-    const decrypted = storage.decryptString(payload).trim();
-    return decrypted ? { token: decrypted, unreadable: false } : { token: '', unreadable: true };
-  } catch {
-    return { token: '', unreadable: true };
-  }
 }
 
 /** Redacts bot tokens and URLs before logging or persisting error strings. */
@@ -160,6 +119,7 @@ export interface TelegramAlertsStatus {
   running: boolean;
   pending_count: number;
   failed_count: number;
+  dead_count?: number;
   last_sent_at: string | null;
   last_error: string | null;
 }
@@ -194,10 +154,7 @@ interface TelegramApiResponse {
   result?: { message_id?: number };
 }
 
-function formatTotalForMessage(
-  amount: number,
-  settingsMap: Record<string, string>,
-): string {
+function formatTotalForMessage(amount: number, settingsMap: Record<string, string>): string {
   const safeAmount = Number.isFinite(amount) ? amount : 0;
   try {
     const snapshot = resolveRegionalSnapshot({
@@ -231,7 +188,25 @@ function formatCancelledTime(rawIso: string | null | undefined, timezone: string
 function truncateTelegramHtml(text: string, maxChars: number): string {
   if (text.length <= maxChars) return text;
   const suffix = '\n...';
-  return `${text.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
+  const budget = Math.max(0, maxChars - suffix.length);
+  const lines = text.split('\n');
+  let kept = '';
+  for (const line of lines) {
+    const candidate = kept ? `${kept}\n${line}` : line;
+    if (candidate.length > budget) break;
+    kept = candidate;
+  }
+  if (kept) {
+    return `${kept}${suffix}`;
+  }
+  // Fallback if even the first line exceeds budget: strip HTML tags and step back from broken entities.
+  const plain = text.replace(/<[^>]*>/g, '');
+  let sliced = plain.slice(0, budget);
+  const ampIdx = sliced.lastIndexOf('&');
+  if (ampIdx !== -1 && sliced.indexOf(';', ampIdx) === -1) {
+    sliced = sliced.slice(0, ampIdx);
+  }
+  return `${sliced}${suffix}`;
 }
 
 /** Formats an Arabic HTML alert message describing a cancelled ongoing order. */
@@ -251,32 +226,40 @@ export function formatOrderCancelledTelegramMessage(
   const timezone = (settingsMap.timezone || 'Africa/Cairo').trim();
 
   const actor = input.actorUserId
-    ? (db
-        .prepare('SELECT name, role FROM users WHERE id = ?')
-        .get(input.actorUserId) as { name?: string; role?: string } | undefined)
+    ? (db.prepare('SELECT name, role FROM users WHERE id = ?').get(input.actorUserId) as
+        | { name?: string; role?: string }
+        | undefined)
     : undefined;
   const approver = input.approvedByUserId
-    ? (db
-        .prepare('SELECT name FROM users WHERE id = ?')
-        .get(input.approvedByUserId) as { name?: string } | undefined)
+    ? (db.prepare('SELECT name FROM users WHERE id = ?').get(input.approvedByUserId) as
+        | { name?: string }
+        | undefined)
     : undefined;
 
-  const orderNumber = escapeTelegramHtml(String(input.orderNumber || input.orderId));
+  const orderNumber = escapeTelegramHtml(
+    truncateRawText(String(input.orderNumber || input.orderId), 40),
+  );
   const typeLabel = ORDER_TYPE_AR[input.orderType] || input.orderType || 'غير محدد';
   const statusLabel =
     ORDER_STATUS_AR[String(input.previousStatus || '').toLowerCase()] || input.previousStatus;
-  const tableLabel = input.tableName ? ` (طاولة ${escapeTelegramHtml(input.tableName)})` : '';
+  const tableLabel = input.tableName
+    ? ` (طاولة ${escapeTelegramHtml(truncateRawText(input.tableName, 40))})`
+    : '';
   const totalLabel = escapeTelegramHtml(formatTotalForMessage(input.originalTotal, settingsMap));
 
-  const actorName = actor?.name ? escapeTelegramHtml(actor.name) : 'غير معروف';
+  const actorName = actor?.name ? escapeTelegramHtml(truncateRawText(actor.name, 60)) : 'غير معروف';
   const actorRole = actor?.role ? ROLE_AR[actor.role] || actor.role : '';
   const actorLine = actorRole ? `${actorName} (${escapeTelegramHtml(actorRole)})` : actorName;
 
-  const reasonText = input.reason && input.reason.trim() ? input.reason.trim() : 'غير محدد';
+  const reasonText = truncateRawText(
+    input.reason && input.reason.trim() ? input.reason.trim() : 'غير محدد',
+    400,
+  );
   const formattedTime = escapeTelegramHtml(formatCancelledTime(input.cancelledAt, timezone));
 
-  const header = businessName
-    ? `🚨 <b>تنبيه إلغاء طلب جاري</b> — <b>${escapeTelegramHtml(businessName)}</b>`
+  const safeBusinessName = truncateRawText(businessName, 80);
+  const header = safeBusinessName
+    ? `🚨 <b>تنبيه إلغاء طلب جاري</b> — <b>${escapeTelegramHtml(safeBusinessName)}</b>`
     : '🚨 <b>تنبيه إلغاء طلب جاري</b>';
 
   const lines: string[] = [
@@ -289,7 +272,9 @@ export function formatOrderCancelledTelegramMessage(
   ];
 
   if (approver?.name) {
-    lines.push(`🔑 <b>موافقة المدير:</b> ${escapeTelegramHtml(approver.name)}`);
+    lines.push(
+      `🔑 <b>موافقة المدير:</b> ${escapeTelegramHtml(truncateRawText(approver.name, 60))}`,
+    );
   }
 
   lines.push(`📝 <b>السبب:</b> ${escapeTelegramHtml(reasonText)}`);
@@ -302,7 +287,7 @@ export function formatOrderCancelledTelegramMessage(
     const shown = visibleItems.slice(0, MAX_DISPLAYED_ITEMS);
     for (const item of shown) {
       const qty = Number(item.quantity ?? 1);
-      const name = escapeTelegramHtml(String(item.product_name || 'صنف'));
+      const name = escapeTelegramHtml(truncateRawText(String(item.product_name || 'صنف'), 100));
       lines.push(`• ${qty}× ${name}`);
     }
     const remaining = visibleItems.length - shown.length;
@@ -322,7 +307,10 @@ export function formatOrderCancelledTelegramMessage(
 export class TelegramAlertsService {
   private flushTimer: ReturnType<typeof setInterval> | null = null;
   private flushPromise: Promise<void> | null = null;
+  private activeFlushIgnoreBackoff = false;
+  private activeFlushIgnoreEnabled = false;
   private flushing = false;
+  private configEpoch = 0;
   private runtimeStarted = false;
   private shutdownRequested = false;
   private shutdownController = new AbortController();
@@ -399,6 +387,7 @@ export class TelegramAlertsService {
       running: this.flushTimer !== null,
       pending_count: counts.pending,
       failed_count: counts.failed,
+      dead_count: counts.dead,
       last_sent_at: cfg.lastSentAt || null,
       last_error: cfg.lastError || null,
     };
@@ -409,8 +398,7 @@ export class TelegramAlertsService {
     const current = this.readConfig(db);
 
     const clearToken = input.clear_bot_token === true;
-    const tokenProvided =
-      typeof input.bot_token === 'string' && input.bot_token.trim().length > 0;
+    const tokenProvided = typeof input.bot_token === 'string' && input.bot_token.trim().length > 0;
     const nextRawToken = clearToken
       ? tokenProvided
         ? input.bot_token!.trim()
@@ -429,8 +417,7 @@ export class TelegramAlertsService {
       throw new Error('Invalid Telegram Admin Chat ID format');
     }
 
-    let nextEnabled =
-      input.enabled !== undefined ? Boolean(input.enabled) : current.enabled;
+    let nextEnabled = input.enabled !== undefined ? Boolean(input.enabled) : current.enabled;
     if (clearToken && !tokenProvided) {
       nextEnabled = false;
     }
@@ -447,15 +434,15 @@ export class TelegramAlertsService {
     if (clearToken && !tokenProvided) {
       entries.telegram_bot_token = '';
     } else if (tokenProvided) {
-      entries.telegram_bot_token = encryptBotToken(nextRawToken);
+      entries.telegram_bot_token = encryptSecret(nextRawToken, 'TelegramAlerts');
     }
 
     const credentialsChanged =
-      (tokenProvided && nextRawToken !== current.botToken) ||
-      nextChatId !== current.adminChatId;
+      (tokenProvided && nextRawToken !== current.botToken) || nextChatId !== current.adminChatId;
 
     db.transaction(() => {
       this.upsertSettings(db, entries);
+      this.configEpoch += 1;
       if (credentialsChanged) {
         db.prepare(
           `UPDATE telegram_notification_outbox
@@ -603,17 +590,35 @@ export class TelegramAlertsService {
     } = {},
   ): Promise<void> {
     if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
-    if (this.flushPromise) return this.flushPromise;
+    while (this.flushPromise) {
+      if (
+        (!options.ignoreBackoff || this.activeFlushIgnoreBackoff) &&
+        (!options.ignoreEnabledFlag || this.activeFlushIgnoreEnabled)
+      ) {
+        return this.flushPromise;
+      }
+      await this.flushPromise.catch(() => {});
+      if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) return;
+    }
+
+    this.activeFlushIgnoreBackoff = Boolean(options.ignoreBackoff);
+    this.activeFlushIgnoreEnabled = Boolean(options.ignoreEnabledFlag);
 
     const run = this.withDatabaseRequest(async () => {
       if (this.shutdownRequested || isOfflineMode() || this.flushing) return;
+      const runConfigEpoch = this.configEpoch;
       const db = getDatabase();
       const cfg = this.readConfig(db);
       if (!cfg.configured || (!cfg.enabled && !options.ignoreEnabledFlag)) return;
 
       this.flushing = true;
       try {
-        while (!this.shutdownRequested && !isOfflineMode() && !isDatabaseMaintenanceActive()) {
+        while (
+          !this.shutdownRequested &&
+          !isOfflineMode() &&
+          !isDatabaseMaintenanceActive() &&
+          runConfigEpoch === this.configEpoch
+        ) {
           const currentTs = sqliteTimestampFromMs(Date.now());
           const rows = (
             options.ignoreBackoff
@@ -621,6 +626,7 @@ export class TelegramAlertsService {
                   .prepare(
                     `SELECT id, event_key, message_text, attempt_count, created_at
                      FROM telegram_notification_outbox
+                     WHERE status IN ('pending', 'failed')
                      ORDER BY id ASC
                      LIMIT ?`,
                   )
@@ -640,7 +646,12 @@ export class TelegramAlertsService {
           if (rows.length === 0) return;
 
           for (const row of rows) {
-            if (this.shutdownRequested || isOfflineMode() || isDatabaseMaintenanceActive()) {
+            if (
+              this.shutdownRequested ||
+              isOfflineMode() ||
+              isDatabaseMaintenanceActive() ||
+              runConfigEpoch !== this.configEpoch
+            ) {
               return;
             }
             const ageMs = Date.now() - parseOutboxCreatedAtMs(row.created_at);
@@ -653,7 +664,13 @@ export class TelegramAlertsService {
                 : row.message_text;
 
             try {
-              await this.sendTelegramMessage(cfg.botToken, cfg.adminChatId, textToSend, options.signal);
+              await this.sendTelegramMessage(
+                cfg.botToken,
+                cfg.adminChatId,
+                textToSend,
+                options.signal,
+              );
+              if (runConfigEpoch !== this.configEpoch) return;
               db.transaction(() => {
                 db.prepare('DELETE FROM telegram_notification_outbox WHERE id = ?').run(row.id);
                 this.upsertSettings(db, {
@@ -662,11 +679,21 @@ export class TelegramAlertsService {
                 });
               })();
             } catch (error) {
+              const httpStatus = (error as { httpStatus?: number })?.httpStatus;
+              const retryAfterSec = (error as { retryAfterSec?: number })?.retryAfterSec;
+              const errMsg = sanitizeTelegramError(error);
+              const permanent = isPermanentRowTelegramError(httpStatus);
               if (!this.shutdownRequested) {
-                const retryAfterSec = (error as { retryAfterSec?: number })?.retryAfterSec;
-                const errMsg = sanitizeTelegramError(error);
-                this.markRowFailed(db, row, errMsg, retryAfterSec);
+                const markedDead = this.markRowFailed(db, row, errMsg, {
+                  retryAfterSec,
+                  permanent,
+                  configEpoch: runConfigEpoch,
+                });
                 log.warn('[TelegramAlerts] Outbox delivery failed:', errMsg);
+                if (markedDead) {
+                  // Do not let a permanently undeliverable row block subsequent alerts in the queue.
+                  continue;
+                }
               }
               return;
             }
@@ -681,6 +708,8 @@ export class TelegramAlertsService {
 
     this.flushPromise = run.finally(() => {
       this.flushPromise = null;
+      this.activeFlushIgnoreBackoff = false;
+      this.activeFlushIgnoreEnabled = false;
     });
     return this.flushPromise;
   }
@@ -719,9 +748,11 @@ export class TelegramAlertsService {
         typeof data.parameters?.retry_after === 'number' && data.parameters.retry_after > 0
           ? data.parameters.retry_after
           : undefined;
-      const err = new Error(
-        data.description || `Telegram API error (${res.status})`,
-      ) as Error & { retryAfterSec?: number };
+      const err = new Error(data.description || `Telegram API error (${res.status})`) as Error & {
+        retryAfterSec?: number;
+        httpStatus?: number;
+      };
+      err.httpStatus = res.status;
       if (retryAfterSec !== undefined) err.retryAfterSec = retryAfterSec;
       throw err;
     }
@@ -735,29 +766,39 @@ export class TelegramAlertsService {
     db: BetterSqlite3.Database,
     row: OutboxRow,
     errorMessage: string,
-    retryAfterSec?: number,
-  ): void {
+    opts: {
+      retryAfterSec?: number;
+      permanent?: boolean;
+      configEpoch?: number;
+    } = {},
+  ): boolean {
+    if (opts.configEpoch !== undefined && opts.configEpoch !== this.configEpoch) {
+      return false;
+    }
     const attempts = row.attempt_count + 1;
+    const isDead = Boolean(opts.permanent) || attempts >= MAX_RETRY_ATTEMPTS;
+    const nextStatus = isDead ? 'dead' : 'failed';
     const delayMs =
-      retryAfterSec !== undefined
-        ? Math.max(1_000, Math.min(MAX_BACKOFF_MS, retryAfterSec * 1000))
+      opts.retryAfterSec !== undefined
+        ? Math.max(1_000, Math.min(MAX_BACKOFF_MS, opts.retryAfterSec * 1000))
         : Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** Math.min(attempts, 5));
     const nowMs = Date.now();
     const currentTs = sqliteTimestampFromMs(nowMs);
-    const nextAttempt = sqliteTimestampFromMs(nowMs + delayMs);
+    const nextAttempt = isDead ? null : sqliteTimestampFromMs(nowMs + delayMs);
 
     db.transaction(() => {
       db.prepare(
         `UPDATE telegram_notification_outbox
-         SET status = 'failed',
+         SET status = ?,
              attempt_count = ?,
              next_attempt_at = ?,
              last_error = ?,
              updated_at = ?
          WHERE id = ?`,
-      ).run(attempts, nextAttempt, errorMessage, currentTs, row.id);
+      ).run(nextStatus, attempts, nextAttempt, errorMessage, currentTs, row.id);
       this.upsertSettings(db, { telegram_last_error: errorMessage });
     })();
+    return isDead;
   }
 
   private readConfig(db: BetterSqlite3.Database): {
@@ -785,14 +826,14 @@ export class TelegramAlertsService {
     for (const row of rows) map[row.key] = row.value;
 
     const rawStoredToken = (map.telegram_bot_token || '').trim();
-    const decrypted = decryptBotToken(rawStoredToken);
+    const decrypted = decryptSecret(rawStoredToken);
     const adminChatId = (map.telegram_admin_chat_id || '').trim();
     const hasBotToken = Boolean(rawStoredToken) && !decrypted.unreadable;
 
     return {
       enabled: map.telegram_alerts_enabled === '1',
-      configured: Boolean(decrypted.token && adminChatId),
-      botToken: decrypted.token,
+      configured: Boolean(decrypted.value && adminChatId),
+      botToken: decrypted.value,
       hasBotToken,
       tokenUnreadable: decrypted.unreadable,
       adminChatId,
@@ -801,21 +842,34 @@ export class TelegramAlertsService {
     };
   }
 
-  private readQueueCounts(db: BetterSqlite3.Database): { pending: number; failed: number } {
+  private readQueueCounts(db: BetterSqlite3.Database): {
+    pending: number;
+    failed: number;
+    dead: number;
+  } {
     try {
       const pending = (
         db
-          .prepare("SELECT COUNT(*) AS cnt FROM telegram_notification_outbox WHERE status = 'pending'")
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM telegram_notification_outbox WHERE status = 'pending'",
+          )
           .get() as { cnt: number }
       ).cnt;
-      const failed = (
+      const retryableFailed = (
         db
-          .prepare("SELECT COUNT(*) AS cnt FROM telegram_notification_outbox WHERE status = 'failed'")
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM telegram_notification_outbox WHERE status = 'failed'",
+          )
           .get() as { cnt: number }
       ).cnt;
-      return { pending, failed };
+      const dead = (
+        db
+          .prepare("SELECT COUNT(*) AS cnt FROM telegram_notification_outbox WHERE status = 'dead'")
+          .get() as { cnt: number }
+      ).cnt;
+      return { pending, failed: retryableFailed + dead, dead };
     } catch {
-      return { pending: 0, failed: 0 };
+      return { pending: 0, failed: 0, dead: 0 };
     }
   }
 
@@ -849,7 +903,10 @@ export class TelegramAlertsService {
 
   private runBackground<T>(operation: Promise<T>, label: string): void {
     const tracked = operation.catch((error) => {
-      if (this.shutdownRequested || (error as { code?: unknown })?.code === 'ERR_SHUTDOWN_ABORTED') {
+      if (
+        this.shutdownRequested ||
+        (error as { code?: unknown })?.code === 'ERR_SHUTDOWN_ABORTED'
+      ) {
         return;
       }
       log.warn(`[TelegramAlerts] ${label} failed:`, sanitizeTelegramError(error));

@@ -405,6 +405,186 @@ async function main() {
     assert.equal(serverMove.body.sourceTable.status, 'available');
     assert.equal(serverMove.body.targetTable.status, 'occupied');
 
+    // New server-app info flags reflect store settings without opening a wildcard settings proxy.
+    setSetting('server_app_bill_printing_enabled', 'false');
+    setSetting('split_checks_enabled', 'true');
+    const infoFlags = await getJson(baseUrl, '/api/server-app/info');
+    assert.equal(infoFlags.status, 200);
+    assert.equal(infoFlags.body.bill_printing_enabled, false);
+    assert.equal(infoFlags.body.split_checks_enabled, true);
+    assert.equal(infoFlags.body.kds_enabled, true);
+
+    // Seed owner PIN for manager-override void verification.
+    const ownerPinHash = bcrypt.hashSync('2468', 10);
+    db.prepare('UPDATE users SET pin_hash = ? WHERE id = ?').run(ownerPinHash, 'server-app-owner');
+
+    const patchJson = async (pathName: string, body: unknown, token?: string) => {
+      const response = await fetch(`${baseUrl}${pathName}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      const parsedBody = (() => {
+        try {
+          return JSON.parse(text);
+        } catch {
+          return text;
+        }
+      })();
+      return { status: response.status, body: parsedBody };
+    };
+
+    // Item-level serve & cancel/void & order-status & billing permission boundaries.
+    db.prepare(
+      `INSERT INTO categories (id, name, slug, is_active, sort_order, created_at, updated_at)
+       VALUES ('cat-srv-test', 'Drinks', 'drinks', 1, 0, ?, ?)`,
+    ).run(now(), now());
+    db.prepare(
+      `INSERT INTO products (id, category_id, name, price, is_active, created_at, updated_at)
+       VALUES ('prod-srv-test', 'cat-srv-test', 'Latte', 5, 1, ?, ?)`,
+    ).run(now(), now());
+
+    const pendingItemId = Number(
+      db
+        .prepare(
+          `INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, created_at, updated_at)
+           VALUES (?, 'prod-srv-test', 'Latte', 5, 1, 5, 0, 5, 'pending', ?, ?)`,
+        )
+        .run(moveOrderId, now(), now()).lastInsertRowid,
+    );
+    const readyItemId = Number(
+      db
+        .prepare(
+          `INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, created_at, updated_at)
+           VALUES (?, 'prod-srv-test', 'Espresso', 4, 1, 4, 0, 4, 'ready', ?, ?)`,
+        )
+        .run(moveOrderId, now(), now()).lastInsertRowid,
+    );
+    const prepItemId = Number(
+      db
+        .prepare(
+          `INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, created_at, updated_at)
+           VALUES (?, 'prod-srv-test', 'Tea', 3, 1, 3, 0, 3, 'preparing', ?, ?)`,
+        )
+        .run(moveOrderId, now(), now()).lastInsertRowid,
+    );
+
+    const unauthServe = await patchJson(
+      `/api/orders/${moveOrderId}/items/${readyItemId}/serve`,
+      {},
+    );
+    assert.equal(unauthServe.status, 401, 'Unauthenticated item serve is rejected with 401');
+
+    const servePending = await patchJson(
+      `/api/orders/${moveOrderId}/items/${pendingItemId}/serve`,
+      {},
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(servePending.status, 409, 'Server cannot mark pending item as served while KDS is enabled');
+    assert.equal(servePending.body.code, 'ITEM_NOT_READY');
+
+    const serveReady = await patchJson(
+      `/api/orders/${moveOrderId}/items/${readyItemId}/serve`,
+      {},
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(serveReady.status, 200, 'Server can mark a ready item as served via Server App');
+    const servedItemRow = db
+      .prepare('SELECT status FROM order_items WHERE id = ?')
+      .get(readyItemId) as { status: string };
+    assert.equal(servedItemRow.status, 'served');
+
+    // Mark second ready item served via order status bulk flag even when order is already served.
+    db.prepare("UPDATE orders SET status = 'served' WHERE id = ?").run(moveOrderId);
+    const secondReadyId = Number(
+      db
+        .prepare(
+          `INSERT INTO order_items (order_id, product_id, product_name, unit_price, quantity, subtotal, tax_amount, total, status, created_at, updated_at)
+           VALUES (?, 'prod-srv-test', 'Mocha', 6, 1, 6, 0, 6, 'ready', ?, ?)`,
+        )
+        .run(moveOrderId, now(), now()).lastInsertRowid,
+    );
+    const bulkServe = await patchJson(
+      `/api/orders/${moveOrderId}/status`,
+      { status: 'served', mark_ready_items_served: true },
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(bulkServe.status, 200, 'Bulk serve updates ready items even when order is already served');
+    const secondReadyRow = db
+      .prepare('SELECT status FROM order_items WHERE id = ?')
+      .get(secondReadyId) as { status: string };
+    assert.equal(secondReadyRow.status, 'served');
+
+    // Server cannot cancel pending items without orders.item.cancel.
+    const serverCancelPending = await patchJson(
+      `/api/orders/${moveOrderId}/items/${pendingItemId}/cancel`,
+      {},
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(serverCancelPending.status, 403, 'Server cannot cancel pending item by default');
+
+    // Server must supply manager PIN to void preparing item.
+    const voidNoPin = await patchJson(
+      `/api/orders/${moveOrderId}/items/${prepItemId}/cancel`,
+      {},
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(voidNoPin.status, 400, 'Voiding preparing item without manager PIN returns 400');
+
+    const voidWithPin = await patchJson(
+      `/api/orders/${moveOrderId}/items/${prepItemId}/cancel`,
+      { override_pin: '2468', reason: 'Guest changed mind' },
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(voidWithPin.status, 200, 'Server can void preparing item with valid owner PIN');
+
+    // Customer update and billing stay gated by backend permissions.
+    const serverCustomerPatch = await patchJson(
+      `/api/orders/${moveOrderId}/customer`,
+      { customer_id: null },
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(serverCustomerPatch.status, 403, 'Server cannot edit customer on open order by default');
+
+    const serverBillGen = await postJson(
+      baseUrl,
+      '/api/bills/generate',
+      { order_id: moveOrderId },
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(serverBillGen.status, 403, 'Server cannot generate bills by default');
+
+    const managerLogin = await postJson(baseUrl, '/api/auth/login', {
+      email: 'manager@server-app.test',
+      password: 'ServerPass123!',
+    });
+    assert.equal(managerLogin.status, 200);
+    const managerBillGen = await postJson(
+      baseUrl,
+      '/api/bills/generate',
+      { order_id: moveOrderId },
+      managerLogin.body.access_token,
+    );
+    assert.equal(managerBillGen.status, 201, 'Manager can generate bills via Server App proxy');
+
+    const serverHeld = await getJson(baseUrl, '/api/held-orders', liveServerLogin.body.access_token);
+    assert.equal(serverHeld.status, 200, 'Server can list held orders via Server App');
+
+    const convertTakeaway = await patchJson(
+      `/api/orders/${moveOrderId}/convert-to-takeaway`,
+      {},
+      liveServerLogin.body.access_token,
+    );
+    assert.equal(convertTakeaway.status, 200, 'Server can convert dine-in order to takeaway');
+    const freedDst = db
+      .prepare('SELECT status FROM tables WHERE id = ?')
+      .get('tbl-move-dst') as { status: string };
+    assert.equal(freedDst.status, 'available');
+
     // Protected forwarded routes must rate-limit LAN clients before auth or downstream work.
     const customerResponses = [];
     for (let i = 0; i < 151; i += 1) {

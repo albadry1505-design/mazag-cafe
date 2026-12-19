@@ -74,6 +74,7 @@ import {
 } from '../countries';
 import { asyncHandler } from '../middleware/async-handler';
 import { getHttpRequestSignal } from '../shutdown';
+import { computeCustomerWalletBalance } from '../services/loyalty';
 
 const router = Router();
 
@@ -1181,17 +1182,7 @@ router.post(
         pointsRedeemed = redeemed.total;
 
         if (['true', '1'].includes(settings.loyalty_enabled || '')) {
-          const credits = db
-            .prepare(
-              `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'credit'`,
-            )
-            .get(bill.customer_id) as { total: number };
-          const debits = db
-            .prepare(
-              `SELECT COALESCE(SUM(amount), 0) as total FROM loyalty_ledger WHERE customer_id = ? AND type = 'debit'`,
-            )
-            .get(bill.customer_id) as { total: number };
-          pointsBalance = Math.max(0, credits.total - debits.total);
+          pointsBalance = computeCustomerWalletBalance(db, bill.customer_id);
         }
       }
 

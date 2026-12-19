@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { RefreshCw, Search, X } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
+import { fetchAllRows } from '@/lib/supabase/paginate';
 import { usePortal } from '@/components/PortalContext';
 import { useLang } from '@/lib/i18n';
 import { formatCurrency, formatDateTime, minorFactorForDigits, parsePaymentDetails } from '@/lib/format';
@@ -62,16 +63,37 @@ export default function OrdersPage() {
         .eq('store_id', storeId)
         .order('created_at', { ascending: false })
         .limit(400),
-      supabase.from('pos_customers').select('*').eq('store_id', storeId),
-      supabase.from('pos_tables').select('*').eq('store_id', storeId),
-      supabase.from('pos_staff').select('*').eq('store_id', storeId),
+      fetchAllRows<CustomerRow>((from, to) =>
+        supabase
+          .from('pos_customers')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<TableRow>((from, to) =>
+        supabase
+          .from('pos_tables')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<StaffRow>((from, to) =>
+        supabase
+          .from('pos_staff')
+          .select('*')
+          .eq('store_id', storeId)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
     setOrders((ordersRes.data ?? []) as OrderRow[]);
     setBills((billsRes.data ?? []) as BillRow[]);
-    setCustomers((customersRes.data ?? []) as CustomerRow[]);
-    setTables((tablesRes.data ?? []) as TableRow[]);
-    setStaff((staffRes.data ?? []) as StaffRow[]);
+    setCustomers(customersRes.data);
+    setTables(tablesRes.data);
+    setStaff(staffRes.data);
     setLoading(false);
   }, [activeStore, supabase]);
 

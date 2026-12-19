@@ -364,6 +364,8 @@ function calculateRawLine(input: TaxEngineInput, line: TaxEngineLine): RawLine {
   } else {
     for (const rule of percentages) {
       if (rule.rate === undefined) throw new Error(`Percent tax rule ${rule.id} requires rate`);
+      const rate = decimal(rule.rate);
+      if (rate.lt(0)) throw new Error(`Percent tax rule ${rule.id} rate cannot be negative`);
       let base = taxableBase;
       for (const dependencyId of rule.baseRuleIds || []) {
         const dependencyAmount = rawAmounts.get(dependencyId);
@@ -374,7 +376,7 @@ function calculateRawLine(input: TaxEngineInput, line: TaxEngineLine): RawLine {
         }
         base = base.plus(dependencyAmount);
       }
-      rawAmounts.set(rule.id, base.mul(decimal(rule.rate)).div('100'));
+      rawAmounts.set(rule.id, base.mul(rate).div('100'));
     }
   }
 

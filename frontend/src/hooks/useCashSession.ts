@@ -30,6 +30,29 @@ export interface ShiftCloseResult {
   variance_cents: number;
   expected_cash_cents: number;
   counted_cash_cents: number;
+  z_number?: number;
+  business_date?: string;
+  opened_at?: string;
+  closed_at?: string;
+  opened_by_name?: string;
+  opening_float_cents?: number;
+  gross_collected_cents?: number;
+  refunded_cents?: number;
+  net_collected_cents?: number;
+  bill_count?: number;
+  refund_count?: number;
+  pay_in_cents?: number;
+  pay_out_cents?: number;
+  safe_drop_cents?: number;
+  payment_methods?: { method: string; count: number; total_cents: number }[];
+  staff_sales?: {
+    user_id: string;
+    name: string;
+    role: string;
+    revenue_cents: number;
+    orderCount: number;
+  }[];
+  notes?: string | null;
 }
 
 export interface CashSessionClosePreviewOrder {
@@ -56,6 +79,26 @@ export interface CashSessionClosePreview {
     sample?: CashSessionClosePreviewOrder[];
   };
   would_block_close: boolean;
+  summary?: {
+    opening_float_cents: number;
+    expected_cash_cents: number;
+    gross_collected_cents: number;
+    refunded_cents: number;
+    net_collected_cents: number;
+    bill_count: number;
+    refund_count: number;
+    pay_in_cents: number;
+    pay_out_cents: number;
+    safe_drop_cents: number;
+    payment_methods: { method: string; count: number; total_cents: number }[];
+    staff_sales: {
+      user_id: string;
+      name: string;
+      role: string;
+      revenue_cents: number;
+      orderCount: number;
+    }[];
+  };
 }
 
 /** Result of a shift refresh. Superseded calls carry no session and must not
@@ -90,6 +133,7 @@ export function useCashSession() {
   const [closeModalOpen, setCloseModalOpen] = useState(false);
   const [floatInput, setFloatInput] = useState('');
   const [countedInput, setCountedInput] = useState('');
+  const [notesInput, setNotesInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [closedResult, setClosedResult] = useState<ShiftCloseResult | null>(null);
@@ -104,6 +148,7 @@ export function useCashSession() {
     setSubmitError(null);
     setClosedResult(null);
     setCountedInput('');
+    setNotesInput('');
     setFloatInput('');
   }
 
@@ -246,11 +291,14 @@ export function useCashSession() {
     setSubmitting(true);
     setSubmitError(null);
     try {
+      const trimmedNotes = notesInput.trim();
       const res = await api.post(`/cash-sessions/${activeSession.id}/close`, {
         counted_cash_cents: countedCents,
+        ...(trimmedNotes ? { notes: trimmedNotes } : {}),
       });
       setClosedResult(res.data);
       setCountedInput('');
+      setNotesInput('');
       setSelectedSessionId(null);
       setClosePreview(null);
       toast.success(t('shiftClosed'));
@@ -327,6 +375,8 @@ export function useCashSession() {
     setFloatInput,
     countedInput,
     setCountedInput,
+    notesInput,
+    setNotesInput,
     submitting,
     submitError,
     setSubmitError,

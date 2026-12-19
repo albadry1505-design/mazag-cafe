@@ -41,6 +41,8 @@ interface Props {
   onShowCashMovement: () => void;
   onShowShift: () => void;
   onShowCloseStaffShift?: () => void;
+  onShowDayClose?: () => void;
+  canCloseDay?: boolean;
   shiftHasOpenSession: boolean;
   shiftLoading: boolean;
   shiftError: string | null;
@@ -74,6 +76,8 @@ export default function PosTopbar({
   onShowCashMovement,
   onShowShift,
   onShowCloseStaffShift,
+  onShowDayClose,
+  canCloseDay = false,
   shiftHasOpenSession,
   shiftLoading,
   shiftError,
@@ -288,6 +292,25 @@ export default function PosTopbar({
             </DropdownMenu>
           )}
 
+          {canUseShift && (
+            <button
+              type="button"
+              data-testid="pos-topbar-shift-btn"
+              onClick={onShowShift}
+              disabled={shiftLoading}
+              title={shiftError ?? (shiftHasOpenSession ? tDashboard('closeShiftSession') : tDashboard('openShift'))}
+              className={`touch-target shrink-0 gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                shiftHasOpenSession
+                  ? 'border-emerald-500/50 bg-emerald-50/70 text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70'
+                  : 'border-border bg-card text-foreground hover:bg-muted active:bg-muted'
+              }`}
+            >
+              {shiftHasOpenSession ? <Lock size={14} /> : <LockOpen size={14} />}
+              <span className="hidden md:inline">
+                {shiftHasOpenSession ? tDashboard('closeShiftSession') : tDashboard('openShift')}
+              </span>
+            </button>
+          )}
           <div className="shrink-0">
             <PrinterStatus />
           </div>
@@ -325,6 +348,12 @@ export default function PosTopbar({
                 >
                   <Lock size={16} />
                   {tDashboard('closeShiftSession')}
+                </DropdownMenuItem>
+              )}
+              {canCloseDay && onShowDayClose && (
+                <DropdownMenuItem onSelect={onShowDayClose}>
+                  <Lock size={16} />
+                  {tDashboard('closeShift')}
                 </DropdownMenuItem>
               )}
               <DropdownMenuItem onSelect={onShowPrintMenu}>

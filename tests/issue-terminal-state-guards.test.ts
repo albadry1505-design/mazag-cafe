@@ -1626,6 +1626,49 @@ async function main(): Promise<void> {
         'customer-tax-context: interstate customer tax is 100',
       );
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Appending items to an ongoing order whose bill is already 'paid' -> 409
+    // ─────────────────────────────────────────────────────────────────────
+    {
+      const paidOngoing = await createOrder({
+        type: 'takeaway',
+        items: [{ product_id: 'prod-400', quantity: 1 }],
+      });
+      assertEqual(paidOngoing.status, 201, 'paid-ongoing: order created');
+      const paidOngoingOrder = paidOngoing.data.order;
+      const genPaid = await api(baseUrl, '/api/bills/generate', {
+        method: 'POST',
+        body: { order_id: paidOngoingOrder.id },
+        headers: A,
+      });
+      assertEqual(genPaid.status, 201, 'paid-ongoing: bill generated');
+      const payFull = await api(baseUrl, `/api/bills/${genPaid.data.bill.id}/payment`, {
+        method: 'POST',
+        body: { method: 'cash', amount: null },
+        headers: A,
+      });
+      assertEqual(payFull.status, 200, 'paid-ongoing: bill fully paid');
+      // Force order back to an active kitchen state while keeping bill='paid' (simulates pay-first / counter race)
+      db.prepare("UPDATE orders SET status = 'preparing' WHERE id = ?").run(paidOngoingOrder.id);
+
+      const appendOnPaid = await api(baseUrl, `/api/orders/${paidOngoingOrder.id}/items`, {
+        method: 'POST',
+        body: { items: [{ product_id: 'prod-400', quantity: 1 }] },
+        headers: A,
+      });
+      assertEqual(
+        appendOnPaid.status,
+        409,
+        'paid-ongoing: POST /orders/:id/items rejects order with paid bill cleanly with 409',
+      );
+      const countAfter = (
+        db
+          .prepare('SELECT COUNT(*) AS c FROM order_items WHERE order_id = ?')
+          .get(paidOngoingOrder.id) as any
+      ).c;
+      assertEqual(countAfter, 1, 'paid-ongoing: rejected append left order_items unchanged');
+    }
   } finally {
     server.close();
     closeDatabase();

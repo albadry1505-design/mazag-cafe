@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import type { AxiosInstance } from 'axios';
 import { Minus, Plus, RotateCcw, X } from 'lucide-react';
 import api from '@/lib/api';
 import toast from 'react-hot-toast';
@@ -24,12 +25,20 @@ export const MIN_CHECKS = 2;
 export const MAX_CHECKS = 20;
 const MAX_LABEL_LENGTH = 40;
 
-/** Only whole, positive quantities of live lines can be divided. */
+function roundQty(value: number): number {
+  return Math.round(value * 10000) / 10000;
+}
+
+function isFractionalQty(value: number): boolean {
+  return !Number.isSafeInteger(value);
+}
+
+/** Live lines with positive finite quantities (whole or weighted) can be divided across checks. */
 function selectableItems(order: Order | null): OrderItem[] {
   return ((order?.items || []) as OrderItem[]).filter(
     (item) =>
       !isTerminalItemStatus(item.status) &&
-      Number.isSafeInteger(Number(item.quantity)) &&
+      Number.isFinite(Number(item.quantity)) &&
       Number(item.quantity) > 0,
   );
 }
@@ -46,7 +55,12 @@ export function buildEvenAllocations(
   return Object.fromEntries(
     items.map((item) => {
       const slots = Array(checkCount).fill(0);
-      for (let unit = 0; unit < Number(item.quantity); unit++) slots[nextSlot++ % checkCount]++;
+      const qty = Number(item.quantity);
+      if (isFractionalQty(qty)) {
+        slots[nextSlot++ % checkCount] = roundQty(qty);
+      } else {
+        for (let unit = 0; unit < qty; unit++) slots[nextSlot++ % checkCount]++;
+      }
       return [item.id, slots];
     }),
   );
@@ -55,6 +69,7 @@ export function buildEvenAllocations(
 /**
  * Updates one check's item count and pulls any excess from other checks so a
  * single tap transfers units cleanly without leaving the row over-allocated.
+ * Preserves fractional quantities for weighted items while keeping integer stepping for whole items.
  */
 export function rebalanceRowAllocation(
   slots: number[],
@@ -62,14 +77,18 @@ export function rebalanceRowAllocation(
   nextValue: number,
   itemQuantity: number,
 ): number[] {
-  const maxQty = Math.max(0, Math.trunc(Number(itemQuantity) || 0));
-  const clamped = Math.max(
-    0,
-    Math.min(maxQty, Number.isFinite(nextValue) ? Math.trunc(nextValue) : 0),
-  );
+  const rawMax = Number(itemQuantity) || 0;
+  const fractional = isFractionalQty(rawMax);
+  const maxQty = Math.max(0, fractional ? roundQty(rawMax) : Math.trunc(rawMax));
+  const sanitized = Number.isFinite(nextValue)
+    ? fractional
+      ? roundQty(nextValue)
+      : Math.trunc(nextValue)
+    : 0;
+  const clamped = Math.max(0, Math.min(maxQty, sanitized));
   const nextSlots = slots.map((qty, idx) => (idx === targetIndex ? clamped : qty));
-  let excess = nextSlots.reduce((sum, qty) => sum + qty, 0) - maxQty;
-  while (excess > 0) {
+  let excess = roundQty(nextSlots.reduce((sum, qty) => sum + qty, 0) - maxQty);
+  while (excess > 1e-6) {
     let donorIndex = -1;
     for (let idx = 0; idx < nextSlots.length; idx++) {
       if (idx === targetIndex || nextSlots[idx] <= 0) continue;
@@ -78,8 +97,11 @@ export function rebalanceRowAllocation(
       }
     }
     if (donorIndex === -1) break;
-    nextSlots[donorIndex] -= 1;
-    excess -= 1;
+    const take = fractional
+      ? Math.min(nextSlots[donorIndex], excess)
+      : Math.min(nextSlots[donorIndex], Math.ceil(excess));
+    nextSlots[donorIndex] = roundQty(nextSlots[donorIndex] - take);
+    excess = roundQty(excess - take);
   }
   return nextSlots;
 }
@@ -94,26 +116,36 @@ export function rebalanceRowAllocation(
 export function SplitCheckModal({
   bill,
   order,
+  apiClient,
+  formatPrice,
   onClose,
   onSplit,
   onSubmittingChange,
 }: {
   bill: Bill;
   order: Order;
+  apiClient?: AxiosInstance;
+  formatPrice?: (price: number) => string;
   onClose: () => void;
   onSplit: (bills: Bill[], departingBill: Bill | null) => void;
   onSubmittingChange?: (submitting: boolean) => void;
 }) {
+  const client = apiClient || api;
+  const basePath = client.defaults && !client.defaults.baseURL?.endsWith('/api') ? '/api' : '';
   const t = useTranslations('pos');
   const tCommon = useTranslations('common');
-  const fmt = useFormatCurrency();
+  const defaultFmt = useFormatCurrency();
+  const fmt = formatPrice || defaultFmt;
   // The caller passes the bill-scoped projection, so these quantities are this
   // check's own share and never a paid sibling's.
   const [sourceOrder, setSourceOrder] = useState<Order>(order);
   const items = useMemo(() => selectableItems(sourceOrder), [sourceOrder]);
-  const availableUnits = items.reduce((sum, item) => sum + Number(item.quantity), 0);
-  const canSplitTable = availableUnits >= MIN_CHECKS;
-  const maxTableChecks = Math.min(MAX_CHECKS, availableUnits);
+  const availableUnits = roundQty(items.reduce((sum, item) => sum + Number(item.quantity), 0));
+  const hasFractionalItem = items.some((item) => isFractionalQty(Number(item.quantity)));
+  const canSplitTable = availableUnits >= MIN_CHECKS || hasFractionalItem;
+  const maxTableChecks = hasFractionalItem
+    ? MAX_CHECKS
+    : Math.min(MAX_CHECKS, Math.floor(availableUnits));
   const checkTotal = Number(bill.total || 0);
 
   // A split-group child is divided for a leaving guest by default; the first
@@ -153,10 +185,10 @@ export function SplitCheckModal({
       Object.fromEntries(
         items.map((item) => {
           const slots = Array.from({ length: next }, (_, i) => old[item.id]?.[i] || 0);
-          const assigned = slots.reduce((sum, value) => sum + value, 0);
-          if (assigned < item.quantity) slots[0] += item.quantity - assigned;
-          if (assigned > item.quantity)
-            slots[0] = Math.max(0, slots[0] - (assigned - item.quantity));
+          const assigned = roundQty(slots.reduce((sum, value) => sum + value, 0));
+          const itemQty = roundQty(Number(item.quantity));
+          if (assigned < itemQty) slots[0] = roundQty(slots[0] + (itemQty - assigned));
+          if (assigned > itemQty) slots[0] = Math.max(0, roundQty(slots[0] - (assigned - itemQty)));
           return [item.id, slots];
         }),
       ),
@@ -191,25 +223,30 @@ export function SplitCheckModal({
     [allocations, count, items],
   );
 
-  const selectedUnits = items.reduce((sum, item) => sum + (selected[item.id] || 0), 0);
-  const remainingUnits = availableUnits - selectedUnits;
-  const unassignedUnits = items.reduce(
-    (sum, item) =>
-      sum +
-      Math.max(
-        0,
-        Number(item.quantity) -
-          (allocations[item.id] || []).reduce((total, value) => total + value, 0),
-      ),
-    0,
+  const selectedUnits = roundQty(items.reduce((sum, item) => sum + (selected[item.id] || 0), 0));
+  const remainingUnits = Math.max(0, roundQty(availableUnits - selectedUnits));
+  const unassignedUnits = roundQty(
+    items.reduce(
+      (sum, item) =>
+        sum +
+        Math.max(
+          0,
+          Number(item.quantity) -
+            (allocations[item.id] || []).reduce((total, value) => total + value, 0),
+        ),
+      0,
+    ),
   );
   const invalidTableAllocation =
     items.some(
       (item) =>
-        (allocations[item.id] || []).reduce((sum, value) => sum + value, 0) !== item.quantity,
+        Math.abs(
+          (allocations[item.id] || []).reduce((sum, value) => sum + value, 0) -
+            Number(item.quantity),
+        ) > 1e-6,
     ) ||
     Array.from({ length: count }, (_, check) =>
-      items.every((item) => !(allocations[item.id]?.[check] > 0)),
+      items.every((item) => !((allocations[item.id]?.[check] || 0) > 0)),
     ).some(Boolean);
   const guestEstimate = items.reduce(
     (sum, item) => sum + (Number(item.total) * (selected[item.id] || 0)) / Number(item.quantity),
@@ -218,13 +255,19 @@ export function SplitCheckModal({
   const remainingEstimate = Math.max(0, checkTotal - guestEstimate);
 
   const setQuantity = (item: OrderItem, value: number) =>
-    setSelected((old) => ({
-      ...old,
-      [item.id]: Math.max(
-        0,
-        Math.min(Number(item.quantity), Number.isFinite(value) ? Math.trunc(value) : 0),
-      ),
-    }));
+    setSelected((old) => {
+      const qty = Number(item.quantity);
+      const fractional = isFractionalQty(qty);
+      const sanitized = Number.isFinite(value)
+        ? fractional
+          ? roundQty(value)
+          : Math.trunc(value)
+        : 0;
+      return {
+        ...old,
+        [item.id]: Math.max(0, Math.min(qty, sanitized)),
+      };
+    });
 
   /**
    * A rejected or unanswered split means the source may have moved on. Re-read
@@ -233,7 +276,7 @@ export function SplitCheckModal({
    */
   const refreshSource = useCallback(async () => {
     try {
-      const { data } = await api.get(`/bills/${bill.id}`);
+      const { data } = await client.get(`${basePath}/bills/${bill.id}`);
       const refreshed = (data?.bill?.order ?? null) as Order | null;
       if (!refreshed) return;
       const nextItems = selectableItems(refreshed);
@@ -259,7 +302,7 @@ export function SplitCheckModal({
     } catch {
       // The draft stays untouched when the check cannot be re-read.
     }
-  }, [bill.id, count]);
+  }, [basePath, bill.id, client, count]);
 
   const submitAllItems = async () => {
     if (invalidTableAllocation) return toast.error(t('allocateAllItems'));
@@ -272,7 +315,7 @@ export function SplitCheckModal({
           return quantity > 0 ? [{ order_item_id: item.id, quantity }] : [];
         }),
       }));
-      const { data } = await api.post(`/bills/${bill.id}/split-check`, { checks });
+      const { data } = await client.post(`${basePath}/bills/${bill.id}/split-check`, { checks });
       onSplit(data.bills, null);
     } catch {
       await refreshSource();
@@ -283,7 +326,7 @@ export function SplitCheckModal({
   };
 
   const submitLeavingGuest = async () => {
-    if (saving || selectedUnits === 0 || remainingUnits === 0) return;
+    if (saving || selectedUnits <= 1e-6 || remainingUnits <= 1e-6) return;
     setSaving(true);
     try {
       // The remainder keeps this bill as checks[0]; the leaving guest is the new
@@ -292,19 +335,19 @@ export function SplitCheckModal({
         {
           label: clampLabel(remainderLabel, t('remainingCheckLabel')),
           items: items.flatMap((item) => {
-            const quantity = Number(item.quantity) - (selected[item.id] || 0);
-            return quantity > 0 ? [{ order_item_id: item.id, quantity }] : [];
+            const quantity = roundQty(Number(item.quantity) - (selected[item.id] || 0));
+            return quantity > 1e-6 ? [{ order_item_id: item.id, quantity }] : [];
           }),
         },
         {
           label: clampLabel(guestLabel, t('leavingGuestLabel')),
           items: items.flatMap((item) => {
-            const quantity = selected[item.id] || 0;
-            return quantity > 0 ? [{ order_item_id: item.id, quantity }] : [];
+            const quantity = roundQty(selected[item.id] || 0);
+            return quantity > 1e-6 ? [{ order_item_id: item.id, quantity }] : [];
           }),
         },
       ];
-      const { data } = await api.post(`/bills/${bill.id}/split-check`, { checks });
+      const { data } = await client.post(`${basePath}/bills/${bill.id}/split-check`, { checks });
       const departing =
         (data.bills as Bill[]).find((created) => Number(created.id) !== Number(bill.id)) ?? null;
       onSplit(data.bills, departing);
@@ -316,7 +359,7 @@ export function SplitCheckModal({
     }
   };
 
-  const allSelected = selectedUnits > 0 && remainingUnits === 0;
+  const allSelected = selectedUnits > 1e-6 && remainingUnits <= 1e-6;
   const stepperBtnClass =
     'size-11 min-h-11 min-w-11 rounded-lg border border-border bg-card text-foreground shadow-2xs flex items-center justify-center transition-[color,background-color,border-color,box-shadow,transform] hover:border-brand/40 hover:bg-brand-light/25 active:scale-[0.98] disabled:opacity-40 dark:border-white/10 dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] dark:hover:border-indigo-400/45 dark:hover:bg-[var(--color-brand-light)]';
 
@@ -496,12 +539,11 @@ export function SplitCheckModal({
               </thead>
               <tbody>
                 {items.map((item: OrderItem) => {
-                  const maxItemQty = Number(item.quantity);
-                  const rowAssigned = (allocations[item.id] || []).reduce(
-                    (sum, value) => sum + value,
-                    0,
+                  const maxItemQty = roundQty(Number(item.quantity));
+                  const rowAssigned = roundQty(
+                    (allocations[item.id] || []).reduce((sum, value) => sum + value, 0),
                   );
-                  const rowUnassigned = maxItemQty - rowAssigned;
+                  const rowUnassigned = roundQty(maxItemQty - rowAssigned);
                   return (
                     <tr key={item.id} className="border-t border-border/80 dark:border-white/10">
                       <td className="p-2.5 sticky start-0 z-10 bg-card">
@@ -525,6 +567,7 @@ export function SplitCheckModal({
                       </td>
                       {Array.from({ length: count }, (_, i) => {
                         const cellQty = allocations[item.id]?.[i] || 0;
+                        const cellStep = isFractionalQty(maxItemQty) ? 0.25 : 1;
                         return (
                           <td key={i} className="p-2">
                             <div className="flex items-center justify-center gap-1.5">
@@ -533,7 +576,9 @@ export function SplitCheckModal({
                                 aria-label={t('decreaseQuantity')}
                                 data-testid={`split-cell-dec-${item.id}-${i}`}
                                 disabled={saving || cellQty <= 0}
-                                onClick={() => updateTableCell(item, i, cellQty - 1)}
+                                onClick={() =>
+                                  updateTableCell(item, i, roundQty(cellQty - cellStep))
+                                }
                                 className={stepperBtnClass}
                               >
                                 <Minus size={15} />
@@ -542,15 +587,15 @@ export function SplitCheckModal({
                                 type="number"
                                 min="0"
                                 max={maxItemQty}
-                                step={1}
-                                inputMode="numeric"
+                                step={isFractionalQty(maxItemQty) ? 'any' : 1}
+                                inputMode={isFractionalQty(maxItemQty) ? 'decimal' : 'numeric'}
                                 disabled={saving}
                                 aria-label={`${item.product_name} - ${labels[i] || `Guest ${i + 1}`}`}
                                 value={cellQty}
                                 onChange={(e) =>
                                   updateTableCell(item, i, Number(e.target.value) || 0)
                                 }
-                                className={`min-h-11 w-12 rounded-lg border px-1 py-1 text-center font-semibold tabular-nums outline-none transition-colors focus:border-brand focus:ring-2 focus:ring-brand/20 ${
+                                className={`min-h-11 w-14 rounded-lg border px-1 py-1 text-center font-semibold tabular-nums outline-none transition-colors focus:border-brand focus:ring-2 focus:ring-brand/20 ${
                                   cellQty > 0
                                     ? 'border-brand/40 bg-brand-light/35 text-brand dark:border-indigo-400/45 dark:bg-[var(--color-brand-light)] dark:text-indigo-300'
                                     : 'border-border bg-card text-foreground dark:border-white/10'
@@ -561,7 +606,9 @@ export function SplitCheckModal({
                                 aria-label={t('increaseQuantity')}
                                 data-testid={`split-cell-inc-${item.id}-${i}`}
                                 disabled={saving || cellQty >= maxItemQty}
-                                onClick={() => updateTableCell(item, i, cellQty + 1)}
+                                onClick={() =>
+                                  updateTableCell(item, i, roundQty(cellQty + cellStep))
+                                }
                                 className={stepperBtnClass}
                               >
                                 <Plus size={15} />
@@ -651,7 +698,12 @@ export function SplitCheckModal({
                               aria-label={t('decreaseQuantity')}
                               data-testid={`guest-item-dec-${item.id}`}
                               disabled={saving || selectedQty <= 0}
-                              onClick={() => setQuantity(item, selectedQty - 1)}
+                              onClick={() =>
+                                setQuantity(
+                                  item,
+                                  roundQty(selectedQty - (isFractionalQty(maxItemQty) ? 0.25 : 1)),
+                                )
+                              }
                               className={stepperBtnClass}
                             >
                               <Minus size={15} />
@@ -660,8 +712,8 @@ export function SplitCheckModal({
                               type="number"
                               min="0"
                               max={item.quantity}
-                              step={1}
-                              inputMode="numeric"
+                              step={isFractionalQty(maxItemQty) ? 'any' : 1}
+                              inputMode={isFractionalQty(maxItemQty) ? 'decimal' : 'numeric'}
                               disabled={saving}
                               aria-label={t('selectedQuantity')}
                               value={selectedQty}
@@ -677,7 +729,12 @@ export function SplitCheckModal({
                               aria-label={t('increaseQuantity')}
                               data-testid={`guest-item-inc-${item.id}`}
                               disabled={saving || selectedQty >= maxItemQty}
-                              onClick={() => setQuantity(item, selectedQty + 1)}
+                              onClick={() =>
+                                setQuantity(
+                                  item,
+                                  roundQty(selectedQty + (isFractionalQty(maxItemQty) ? 0.25 : 1)),
+                                )
+                              }
                               className={stepperBtnClass}
                             >
                               <Plus size={15} />
@@ -685,7 +742,7 @@ export function SplitCheckModal({
                           </div>
                         </td>
                         <td className="p-2.5 text-center font-medium tabular-nums">
-                          {maxItemQty - selectedQty}
+                          {roundQty(Math.max(0, maxItemQty - selectedQty))}
                         </td>
                       </tr>
                     );
@@ -693,7 +750,7 @@ export function SplitCheckModal({
                 </tbody>
               </table>
             )}
-            {selectedUnits === 0 && items.length > 0 && (
+            {selectedUnits <= 1e-6 && items.length > 0 && (
               <p className="mt-3 text-sm text-muted-foreground">{t('selectAtLeastOneItem')}</p>
             )}
             {allSelected && (
@@ -779,7 +836,7 @@ export function SplitCheckModal({
             <Button
               className={`min-h-11 rounded-xl font-semibold ${CHECKOUT_PRIMARY_CTA_CLASS}`}
               onClick={submitLeavingGuest}
-              disabled={saving || selectedUnits === 0 || items.length === 0}
+              disabled={saving || selectedUnits <= 1e-6 || items.length === 0}
             >
               {saving ? tCommon('saving') : t('createChecks')}
             </Button>

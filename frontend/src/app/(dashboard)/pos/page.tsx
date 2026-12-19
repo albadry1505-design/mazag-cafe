@@ -41,6 +41,7 @@ import { canPayScheduledOrder, isPayableBill } from '@/lib/order-payment-state';
 import { formatScheduledInstantForDisplay, parseScheduledForInput } from '@/lib/scheduled-time';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { ShiftOpenModal } from '@/components/dashboard/ShiftOpenModal';
 import { ShiftCloseModal } from '@/components/dashboard/ShiftCloseModal';
 import { useCashSession } from '@/hooks/useCashSession';
@@ -334,6 +335,7 @@ export default function POSPage() {
     if (next) setLeftSidebarOpen(false);
   }, [rushMode, setRushMode, setLeftSidebarOpen]);
   const t = useTranslations('pos');
+  const tDashboard = useTranslations('dashboard');
   const tSettings = useTranslations('settings');
   const tExpenses = useTranslations('expenses');
   const tCommon = useTranslations('common');
@@ -355,10 +357,51 @@ export default function POSPage() {
   const currencyFmt = useFormatCurrency();
   const { confirm, ConfirmDialog, isConfirmOpen } = useConfirm();
   const cashDrawer = useCashDrawerMovements();
+  const router = useRouter();
   const shift = useCashSession();
   // Shift actions follow the same owner/manager/cashier group as the
   // backend route gates (backend still enforces; this only hides the entry).
   const canUseShift = tenantCan(currentTenant, 'cash.shifts.view');
+  const canCloseDay = tenantCan(currentTenant, 'cash.day-close');
+  const [todayClosedBanner, setTodayClosedBanner] = useState<{
+    date: string;
+    zNumber: number | null;
+  } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchDayCloseState = () => {
+      api
+        .get('/business-days/current')
+        .then((res) => {
+          if (cancelled) return;
+          if (!res.data?.day && res.data?.latest_closed_day) {
+            setTodayClosedBanner({
+              date: String(res.data.latest_closed_day.day_number || ''),
+              zNumber: res.data.latest_closed_day.zReport?.z_number ?? null,
+            });
+          } else {
+            setTodayClosedBanner(null);
+          }
+        })
+        .catch(() => {
+          /* ignore */
+        });
+    };
+    fetchDayCloseState();
+    const onDayChanged = () => fetchDayCloseState();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('flo-day-closed', onDayChanged);
+      window.addEventListener('flo-day-opened', onDayChanged);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('flo-day-closed', onDayChanged);
+        window.removeEventListener('flo-day-opened', onDayChanged);
+      }
+    };
+  }, [user?.id]);
 
   const { categorySort, itemSort } = usePosSortPreference();
   const [categories, setCategories] = useState<Category[]>([]);
@@ -5096,6 +5139,24 @@ export default function POSPage() {
           )}
         </div>
       )}
+      {todayClosedBanner && (
+        <div
+          role="status"
+          data-testid="pos-day-closed-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 px-4 py-2 text-xs text-amber-900 dark:text-amber-200"
+        >
+          <span className="font-medium">{tDashboard('noOpenBusinessDayPosBanner')}</span>
+          {canCloseDay && (
+            <button
+              type="button"
+              onClick={() => router.push('/dashboard?action=business-day')}
+              className="font-semibold underline hover:opacity-80"
+            >
+              {tDashboard('openBusinessDay')}
+            </button>
+          )}
+        </div>
+      )}
       <PosTopbar
         products={products}
         onTopItemSelect={handleProductClick}
@@ -5134,6 +5195,8 @@ export default function POSPage() {
         shiftLoading={shift.loading}
         shiftError={shift.error}
         canUseShift={canUseShift}
+        canCloseDay={canCloseDay}
+        onShowDayClose={() => router.push('/dashboard?action=business-day')}
         onShowPrintMenu={() => setShowPrintMenuModal(true)}
         fullscreen={fullscreen}
         onToggleFullscreen={toggleFullscreen}

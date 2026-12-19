@@ -50,6 +50,7 @@ const {
   restoreBackup,
   validateInventoryLedgerDatabase,
   buildIdealSchemaDb,
+  MIGRATIONS,
 } = require('../main/db') as typeof import('../main/db');
 const { adjustProductStock } =
   require('../main/services/inventory') as typeof import('../main/services/inventory');
@@ -1558,10 +1559,11 @@ async function run() {
     fs.writeFileSync(liveDbPath, 'corrupted data from interrupted write');
 
     initDatabase();
+    const expectedLatestSchema = MIGRATIONS[MIGRATIONS.length - 1].version;
     assert.equal(
       getCurrentSchemaVersion(),
-      126,
-      'interrupted v114 replacement recovered and migrated to v126',
+      expectedLatestSchema,
+      `interrupted v114 replacement recovered and migrated to v${expectedLatestSchema}`,
     );
     assert.equal(
       fs.existsSync(journalPath),

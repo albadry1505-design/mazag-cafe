@@ -53,7 +53,7 @@ async function main() {
   console.log('='.repeat(50));
 
   const db = initTestDb();
-  const { authHeader: ownerAuth } = seedOwnerUser(db);
+  const { userId: ownerId, authHeader: ownerAuth } = seedOwnerUser(db);
   const { authHeader: managerAuth } = seedManagerUser(db);
 
   // Inline cashier seed — no test-setup helper exists for it, and we only need it
@@ -309,6 +309,60 @@ async function main() {
       .get() as { n: number };
     assertEqualOrThrow(stillThere.n, 2, 'Tables land on "Mezz"');
     console.log(`   ✓ "Mezzanine Level" → "Mezz" via ${encodedFloorEscaped}`);
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Scenario G: Table status guard protects active and held orders
+    // ═══════════════════════════════════════════════════════════════════
+    console.log('\n─── Scenario G: Active/held order table-freeing guard ───');
+    const guardTs = now();
+    db.prepare(
+      `INSERT INTO tables (id, number, capacity, floor, status, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'occupied', ?, ?)`,
+    ).run('tbl-guard-1', 'GRD1', 4, 'Mezz', guardTs, guardTs);
+    db.prepare(
+      `INSERT INTO orders (id, order_number, type, table_id, status, subtotal, total, user_id, created_at, updated_at)
+       VALUES (9901, 'ORD-GRD1', 'dine_in', 'tbl-guard-1', 'preparing', 100, 100, ?, ?, ?)`,
+    ).run(ownerId, guardTs, guardTs);
+
+    const blockActive = await api(baseUrl, '/api/tables/tbl-guard-1/status', {
+      method: 'PATCH',
+      headers: ownerAuth,
+      body: JSON.stringify({ status: 'available' }),
+    });
+    assertEqualOrThrow(
+      blockActive.status,
+      409,
+      'Manual available transition rejected while active order exists',
+    );
+
+    db.prepare("UPDATE orders SET status = 'completed', updated_at = ? WHERE id = 9901").run(now());
+    db.prepare(
+      `INSERT INTO held_orders (id, table_id, items, guest_count, order_notes, waived_charge_ids, opted_in_charge_ids, created_at, updated_at)
+       VALUES ('held-guard-1', 'tbl-guard-1', '[]', 2, '', '[]', '[]', ?, ?)`,
+    ).run(guardTs, guardTs);
+    const blockHeld = await api(baseUrl, '/api/tables/tbl-guard-1/status', {
+      method: 'PATCH',
+      headers: ownerAuth,
+      body: JSON.stringify({ status: 'cleaning' }),
+    });
+    assertEqualOrThrow(
+      blockHeld.status,
+      409,
+      'Manual cleaning transition rejected while held order exists',
+    );
+
+    db.prepare("DELETE FROM held_orders WHERE id = 'held-guard-1'").run();
+    const allowClean = await api(baseUrl, '/api/tables/tbl-guard-1/status', {
+      method: 'PATCH',
+      headers: ownerAuth,
+      body: JSON.stringify({ status: 'available' }),
+    });
+    assertEqualOrThrow(
+      allowClean.status,
+      200,
+      'Table transitions to available once active/held orders are cleared',
+    );
+    console.log('   ✓ Manual status transition blocked while active/held order exists');
 
     console.log('\n✅ All floor management scenarios passed');
   } catch (error: any) {

@@ -31,20 +31,20 @@ Module._load = function (request: string, _parent: unknown, _isMain: boolean) {
 
 process.env.JWT_SECRET = 'test-secret-supabase-sync';
 
-const {
-  initDatabase,
-  getDatabase,
-  closeDatabase,
-  now,
-} = require('../main/db') as typeof import('../main/db');
-const { runHealthCheck } = require('../main/services/schema-health') as typeof import('../main/services/schema-health');
-const { supabaseSync } = require('../main/services/supabase-sync') as typeof import('../main/services/supabase-sync');
-const { databaseRoutes } = require('../main/routes/database') as typeof import('../main/routes/database');
+const { initDatabase, getDatabase, closeDatabase, now } =
+  require('../main/db') as typeof import('../main/db');
+const { runHealthCheck } =
+  require('../main/services/schema-health') as typeof import('../main/services/schema-health');
+const { supabaseSync } =
+  require('../main/services/supabase-sync') as typeof import('../main/services/supabase-sync');
+const { databaseRoutes } =
+  require('../main/routes/database') as typeof import('../main/routes/database');
 
 async function startMockIngestServer() {
   const receivedBatches: any[] = [];
   let failNext = false;
   let onRequestHook: (() => void) | null = null;
+  let rejectedIdsNext: number[] = [];
 
   const server = http.createServer((req, res) => {
     let body = '';
@@ -81,14 +81,21 @@ async function startMockIngestServer() {
         );
         return;
       }
-      const appliedIds = Array.isArray(parsed.mutations)
+      const rejectedSet = new Set(rejectedIdsNext);
+      rejectedIdsNext = [];
+      const allIds = Array.isArray(parsed.mutations)
         ? parsed.mutations.map((m: any) => m.outbox_id).filter((id: any) => typeof id === 'number')
         : [];
+      const appliedIds = allIds.filter((id: number) => !rejectedSet.has(id));
+      const rejectedIds = allIds
+        .filter((id: number) => rejectedSet.has(id))
+        .map((id: number) => ({ outbox_id: id, reason: 'mock_rejected' }));
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
           ok: true,
           applied_ids: appliedIds,
+          rejected_ids: rejectedIds,
           server_time: new Date().toISOString(),
         }),
       );
@@ -102,6 +109,9 @@ async function startMockIngestServer() {
     receivedBatches,
     setFailNext: (v: boolean) => {
       failNext = v;
+    },
+    setRejectedOutboxIdsNext: (ids: number[]) => {
+      rejectedIdsNext = ids;
     },
     setOnRequestHook: (fn: (() => void) | null) => {
       onRequestHook = fn;
@@ -153,7 +163,9 @@ async function run() {
     ).run(ts, ts);
 
     // While sync is disabled, outbox must stay empty
-    const preCount = (db.prepare('SELECT COUNT(*) AS cnt FROM supabase_sync_outbox').get() as { cnt: number }).cnt;
+    const preCount = (
+      db.prepare('SELECT COUNT(*) AS cnt FROM supabase_sync_outbox').get() as { cnt: number }
+    ).cnt;
     assert.equal(preCount, 0, 'Outbox must remain empty while sync is disabled');
 
     // 2. Configure & enable sync -> triggers initial backfill
@@ -167,7 +179,10 @@ async function run() {
     assert.equal(statusAfterConfig.enabled, true);
     assert.equal(statusAfterConfig.configured, true);
     assert.equal(statusAfterConfig.has_token, true);
-    assert.ok(statusAfterConfig.pending_count >= 5, 'Backfill must queue existing historical records');
+    assert.ok(
+      statusAfterConfig.pending_count >= 5,
+      'Backfill must queue existing historical records',
+    );
 
     // Test connection ping
     const pingRes = await supabaseSync.testConnection();
@@ -184,17 +199,27 @@ async function run() {
 
     // Inspect flushed payloads: must include staff/products/tables/customers WITHOUT secrets or stock_quantity
     const allMutations = mock.receivedBatches.flatMap((b) => b.body.mutations || []);
-    const staffMut = allMutations.find((m: any) => m.entity_type === 'staff' && m.entity_id === ownerId);
+    const staffMut = allMutations.find(
+      (m: any) => m.entity_type === 'staff' && m.entity_id === ownerId,
+    );
     assert.ok(staffMut, 'Staff row must be synced');
     assert.equal(staffMut.row.password, undefined, 'Staff password must never be synced');
     assert.equal(staffMut.row.pin_hash, undefined, 'Staff pin_hash must never be synced');
     assert.equal(staffMut.row.hourly_rate, undefined, 'Staff hourly_rate must never be synced');
 
-    const prodMut = allMutations.find((m: any) => m.entity_type === 'products' && m.entity_id === 'prod-1');
+    const prodMut = allMutations.find(
+      (m: any) => m.entity_type === 'products' && m.entity_id === 'prod-1',
+    );
     assert.ok(prodMut, 'Product row must be synced');
-    assert.equal(prodMut.row.stock_quantity, undefined, 'Product stock_quantity must never be synced');
+    assert.equal(
+      prodMut.row.stock_quantity,
+      undefined,
+      'Product stock_quantity must never be synced',
+    );
 
-    const custMut = allMutations.find((m: any) => m.entity_type === 'customers' && m.entity_id === 'cust-1');
+    const custMut = allMutations.find(
+      (m: any) => m.entity_type === 'customers' && m.entity_id === 'cust-1',
+    );
     assert.ok(custMut, 'Customer row must be synced');
     assert.equal(custMut.row.phone, '+201001234567');
 
@@ -204,7 +229,9 @@ async function run() {
        VALUES ('prod-1', -1, 'sale', 'test', ?, 49, ?)`,
     ).run(ownerId, ts);
     db.prepare(`UPDATE products SET stock_quantity = 49 WHERE id = 'prod-1'`).run();
-    db.prepare(`UPDATE users SET password = 'new-password', hourly_rate = 99 WHERE id = ?`).run(ownerId);
+    db.prepare(`UPDATE users SET password = 'new-password', hourly_rate = 99 WHERE id = ?`).run(
+      ownerId,
+    );
     db.prepare(
       `INSERT INTO staff_attendance_logs (id, user_id, business_date, clock_in_at, status)
        VALUES ('att-1', ?, '2026-12-01', ?, 'open')`,
@@ -242,7 +269,9 @@ async function run() {
     ).run(ownerId, ts);
 
     const queuedTypes = (
-      db.prepare('SELECT entity_type FROM supabase_sync_outbox').all() as Array<{ entity_type: string }>
+      db.prepare('SELECT entity_type FROM supabase_sync_outbox').all() as Array<{
+        entity_type: string;
+      }>
     ).map((r) => r.entity_type);
     assert.ok(queuedTypes.includes('orders'));
     assert.ok(queuedTypes.includes('order_items'));
@@ -274,7 +303,12 @@ async function run() {
     ];
     for (const entityType of allEntityTypes) {
       assert.doesNotThrow(
-        () => (supabaseSync as any).readEntityRow(db, entityType, entityType === 'bill_items' ? '1:1' : '1'),
+        () =>
+          (supabaseSync as any).readEntityRow(
+            db,
+            entityType,
+            entityType === 'bill_items' ? '1:1' : '1',
+          ),
         `readEntityRow failed for entity type ${entityType}`,
       );
     }
@@ -288,7 +322,9 @@ async function run() {
 
     // Concurrent edit during in-flight flush must NOT be lost
     mock.setOnRequestHook(() => {
-      db.prepare(`UPDATE tables SET status = 'available', updated_at = ? WHERE id = 'tbl-1'`).run(now());
+      db.prepare(`UPDATE tables SET status = 'available', updated_at = ? WHERE id = 'tbl-1'`).run(
+        now(),
+      );
     });
     await supabaseSync.syncNow();
     const remainingAfterConcurrent = db
@@ -309,7 +345,9 @@ async function run() {
     ).run(now());
     await assert.rejects(() => supabaseSync.testConnection(), /offline/i);
     await assert.rejects(() => supabaseSync.syncNow(), /offline/i);
-    db.prepare(`UPDATE settings SET value = 'false', updated_at = ? WHERE key = 'offline_mode'`).run(now());
+    db.prepare(
+      `UPDATE settings SET value = 'false', updated_at = ? WHERE key = 'offline_mode'`,
+    ).run(now());
 
     // 7. Database export must redact supabase_sync_token and exclude supabase_sync_outbox
     const app = express();
@@ -326,12 +364,59 @@ async function run() {
       const exportRes = await fetch(`http://127.0.0.1:${port}/api/db/export`);
       assert.equal(exportRes.status, 200);
       const exportJson = (await exportRes.json()) as { data: Record<string, any[]> };
-      assert.equal(exportJson.data.supabase_sync_outbox, undefined, 'Outbox table must be excluded from export');
-      const tokenRow = (exportJson.data.settings || []).find((s: any) => s.key === 'supabase_sync_token');
-      assert.equal(tokenRow?.value, '[REDACTED]', 'supabase_sync_token must be redacted from export');
+      assert.equal(
+        exportJson.data.supabase_sync_outbox,
+        undefined,
+        'Outbox table must be excluded from export',
+      );
+      const tokenRow = (exportJson.data.settings || []).find(
+        (s: any) => s.key === 'supabase_sync_token',
+      );
+      assert.equal(
+        tokenRow?.value,
+        '[REDACTED]',
+        'supabase_sync_token must be redacted from export',
+      );
     } finally {
       await new Promise<void>((resolve) => apiServer.close(() => resolve()));
     }
+
+    // 8. Token encryption-at-rest, IPv6 localhost URL validation, and rejected_ids retention
+    const storedTokenRow = db
+      .prepare(`SELECT value FROM settings WHERE key = 'supabase_sync_token'`)
+      .get() as { value: string };
+    assert.ok(
+      storedTokenRow.value.startsWith('enc:v1:'),
+      'supabase_sync_token must be stored encrypted with enc:v1: prefix',
+    );
+    const { normalizeSupabaseUrl } =
+      require('../main/services/supabase-sync') as typeof import('../main/services/supabase-sync');
+    assert.equal(
+      normalizeSupabaseUrl('http://[::1]:54321/'),
+      'http://[::1]:54321',
+      'IPv6 loopback URL is recognized as local HTTP allowed URL',
+    );
+
+    db.prepare(`UPDATE categories SET name = 'Tea Updated', updated_at = ? WHERE id = 'cat-1'`).run(
+      now(),
+    );
+    db.prepare(`UPDATE tables SET status = 'occupied', updated_at = ? WHERE id = 'tbl-1'`).run(
+      now(),
+    );
+    const queuedPartial = db
+      .prepare(`SELECT id, entity_type FROM supabase_sync_outbox ORDER BY id ASC`)
+      .all() as Array<{ id: number; entity_type: string }>;
+    const rejectedTarget = queuedPartial.find((r) => r.entity_type === 'tables');
+    assert.ok(rejectedTarget, 'Expected table mutation in outbox');
+    mock.setRejectedOutboxIdsNext([rejectedTarget!.id]);
+    await supabaseSync.syncNow();
+    const afterPartial = db
+      .prepare(`SELECT id, status, last_error FROM supabase_sync_outbox`)
+      .all() as Array<{ id: number; status: string; last_error: string | null }>;
+    assert.equal(afterPartial.length, 1, 'Applied rows are deleted while rejected row is retained');
+    assert.equal(afterPartial[0].id, rejectedTarget!.id);
+    assert.equal(afterPartial[0].status, 'failed');
+    assert.ok((afterPartial[0].last_error || '').includes('Rejected by cloud ingest validation'));
 
     console.log('ALL SUPABASE SYNC TESTS PASSED');
   } finally {

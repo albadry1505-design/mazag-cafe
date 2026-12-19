@@ -917,6 +917,183 @@ async function main() {
       '₹90.00',
       'slip sums stored balances from refunded and open split checks',
     );
+
+    // ── Refund method normalization & invalid method validation ───────────
+    db.prepare(
+      `INSERT INTO payment_methods (id, name, is_active, sort_order, created_at, updated_at)
+       VALUES (?, ?, 1, 1, ?, ?)`,
+    ).run(901, 'Instapay', now(), now());
+
+    const normCashBill = await newPaidBill('prod-refund');
+    resetPinRateLimitForTests();
+    const normCashRefund = await api(baseUrl, '/api/refunds', {
+      method: 'POST',
+      body: {
+        bill_id: normCashBill.bill.id,
+        amount: 100,
+        method: ' Cash ',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(normCashRefund.status, 201, 'padded cash refund method is accepted');
+    assertEqual(
+      normCashRefund.data.refund.method,
+      'cash',
+      'padded cash refund method normalizes to lowercase canonical cash',
+    );
+
+    const normCustomBill = await newPaidBill('prod-refund');
+    resetPinRateLimitForTests();
+    const normCustomRefund = await api(baseUrl, '/api/refunds', {
+      method: 'POST',
+      body: {
+        bill_id: normCustomBill.bill.id,
+        amount: 100,
+        method: '  instapay  ',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(
+      normCustomRefund.status,
+      201,
+      'case-variant active custom refund method is accepted',
+    );
+    assertEqual(
+      normCustomRefund.data.refund.method,
+      'Instapay',
+      'custom refund method normalizes to configured canonical casing',
+    );
+
+    const badMethodBill = await newPaidBill('prod-refund');
+    resetPinRateLimitForTests();
+    const badMethodRefund = await api(baseUrl, '/api/refunds', {
+      method: 'POST',
+      body: {
+        bill_id: badMethodBill.bill.id,
+        amount: 100,
+        method: 'bitcoin_unknown',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(badMethodRefund.status, 400, 'unsupported refund method is rejected with 400');
+
+    // ── Sequential proportional item-level refunds on a 50%-discounted bill ─
+    db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('discount_mode', 'both', ?)
+       ON CONFLICT(key) DO UPDATE SET value = 'both', updated_at = excluded.updated_at`,
+    ).run(now());
+    db.prepare(
+      `INSERT INTO settings (key, value, updated_at) VALUES ('discount_max_percentage', '0', ?)
+       ON CONFLICT(key) DO UPDATE SET value = '0', updated_at = excluded.updated_at`,
+    ).run(now());
+    const discOrderRes = await api(baseUrl, '/api/orders', {
+      method: 'POST',
+      body: {
+        type: 'takeaway',
+        items: [
+          { product_id: 'prod-refund', quantity: 1 },
+          { product_id: 'prod-refund', quantity: 1 },
+        ],
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(
+      discOrderRes.status,
+      201,
+      'two-line order created for proportional discounted refund',
+    );
+    const discOrder = discOrderRes.data.order;
+    const discApply = await api(baseUrl, `/api/orders/${discOrder.id}/discount`, {
+      method: 'POST',
+      body: {
+        discount_type: 'percentage',
+        discount_value: 50,
+        discount_reason: 'Half price',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(discApply.status, 200, '50% order discount applied');
+    const discBillGen = await api(baseUrl, '/api/bills/generate', {
+      method: 'POST',
+      body: { order_id: discOrder.id },
+      headers: ownerAuth,
+    });
+    const discBillPay = await api(baseUrl, `/api/bills/${discBillGen.data.bill.id}/payment`, {
+      method: 'POST',
+      body: { method: 'cash', amount: null },
+      headers: ownerAuth,
+    });
+    assertEqual(discBillPay.data.bill.total, 100, '50% discount brings two 100-unit items to 100');
+    db.prepare(`UPDATE order_items SET status = 'ready' WHERE order_id = ?`).run(discOrder.id);
+
+    const billWithRefundable = await api(baseUrl, `/api/bills/${discBillGen.data.bill.id}`, {
+      headers: ownerAuth,
+    });
+    assertEqual(
+      billWithRefundable.data.bill.order.items[0].refundable_total,
+      50,
+      'first item exposes net discounted refundable_total of 50',
+    );
+    assertEqual(
+      billWithRefundable.data.bill.order.items[1].refundable_total,
+      50,
+      'second item exposes net discounted refundable_total of 50',
+    );
+
+    resetPinRateLimitForTests();
+    const item1Refund = await api(baseUrl, '/api/refunds', {
+      method: 'POST',
+      body: {
+        bill_id: discBillGen.data.bill.id,
+        order_item_id: discOrder.items[0].id,
+        method: 'cash',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(item1Refund.status, 201, 'first discounted item refunds cleanly');
+    assertEqual(
+      item1Refund.data.refund.amount_cents,
+      5000,
+      'first discounted item refunds 5000 cents instead of gross 10000 cents',
+    );
+
+    resetPinRateLimitForTests();
+    const item2Refund = await api(baseUrl, '/api/refunds', {
+      method: 'POST',
+      body: {
+        bill_id: discBillGen.data.bill.id,
+        order_item_id: discOrder.items[1].id,
+        method: 'cash',
+        override_pin: '1234',
+        manager_id: managerId,
+      },
+      headers: ownerAuth,
+    });
+    assertEqual(
+      item2Refund.status,
+      201,
+      'second discounted item keeps original proportional weight after first item becomes refunded',
+    );
+    assertEqual(
+      item2Refund.data.refund.amount_cents,
+      5000,
+      'second discounted item refunds remaining 5000 cents',
+    );
+    assertEqual(
+      item2Refund.data.bill.payment_status,
+      'refunded',
+      'refunding both discounted items settles bill refund to refunded',
+    );
   } finally {
     server.close();
     closeDatabase();

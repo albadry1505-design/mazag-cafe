@@ -11,6 +11,7 @@ import { billRoutes } from './bills';
 import { refundRoutes } from './refunds';
 import { cashClosureRoutes } from './cash-closures';
 import { cashSessionRoutes } from './cash-sessions';
+import { businessDayRoutes } from './business-days';
 import { inventoryRoutes } from './inventory';
 import { supplyRoutes } from './supplies';
 import { expenseRoutes } from './expenses';
@@ -125,6 +126,7 @@ export function registerRoutes(app: Express): void {
   app.use('/api/refunds', refundRoutes);
   app.use('/api/cash-closures', cashClosureRoutes);
   app.use('/api/cash-sessions', cashSessionRoutes);
+  app.use('/api/business-days', businessDayRoutes);
   app.use('/api/inventory', inventoryRoutes);
   app.use('/api/supplies', supplyRoutes);
   app.use('/api/expenses', expenseRoutes);

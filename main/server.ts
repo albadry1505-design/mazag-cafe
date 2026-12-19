@@ -32,7 +32,7 @@ import {
 import { initFromDb as initWhatsAppFromDb } from './services/whatsapp';
 import { startScheduledOrderSweep, stopScheduledOrderSweep } from './services/scheduled-orders';
 import { postHogApiFailureMiddleware, apiSlowRequestMiddleware } from './services/posthog';
-import { API_JSON_BODY_LIMIT } from './http-limits';
+import { API_JSON_BODY_LIMIT, DEFAULT_API_JSON_BODY_LIMIT } from './http-limits';
 import { buildCspHeader } from './csp';
 import { resolveContainedPath } from './lib/path-containment';
 import { setServerPort } from './server-state';
@@ -215,31 +215,30 @@ export function startServer(): Promise<void> {
     app.use(cors(corsOptions));
     app.use(apiSlowRequestMiddleware);
     app.use(postHogApiFailureMiddleware);
-    // Scope the anonymous pre-login route to a body limit far below the
-    // general API import limit, so it can't force a large allocation.
-    app.use('/api/support-ticket/pre-login', express.json({ limit: '300kb' }));
-    app.use(express.json({ limit: API_JSON_BODY_LIMIT }));
-    app.use((error: any, req: Request, res: Response, next: NextFunction) => {
-      if (error?.type === 'entity.too.large') {
-        res.status(413).json({
-          error:
-            req.path === '/api/support-ticket/pre-login'
-              ? 'Request body is too large.'
-              : `Request body is too large. JSON imports are limited to ${API_JSON_BODY_LIMIT}; use Backup/Restore for full database migration.`,
-        });
-        return;
-      }
-      next(error);
-    });
-    // Restore empty body default for Express 5 compatibility.
-    app.use((req: Request, _res: Response, next: NextFunction) => {
-      if (req.body === undefined) req.body = {};
+    // ── Content Security Policy ────────────────────────────────────────
+    // Blocks eval() and remote code; unsafe-inline allowed for Next.js and Tailwind.
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Security-Policy', buildCspHeader(req));
       next();
     });
     app.use('/api', databaseMaintenanceMiddleware);
 
     // ── Global API rate limiting ───────────────────────────────────────
-    // Protect all API routes with express-rate-limit and LAN bypass.
+    // Unauthenticated requests (including LAN peers) are bounded before JSON body allocation.
+    app.use(
+      '/api',
+      expressRateLimit({
+        windowMs: 60 * 1000,
+        limit: 240,
+        standardHeaders: true,
+        legacyHeaders: false,
+        skip: (req: Request) =>
+          req.path.toLowerCase() === '/api/health' ||
+          Boolean(req.headers.authorization?.startsWith('Bearer ')),
+      }),
+    );
+    // Protect authenticated/public API routes from external floods while keeping LAN POS traffic responsive.
     app.use(
       '/api',
       expressRateLimit({
@@ -251,16 +250,46 @@ export function startServer(): Promise<void> {
       }),
     );
 
-    // ── Content Security Policy ────────────────────────────────────────
-    // Blocks eval() and remote code; unsafe-inline allowed for Next.js and Tailwind.
+    // ── Auth middleware BEFORE JSON parsing on protected routes ────────
+    // Prevents unauthenticated clients from allocating large JSON bodies.
+    app.use(requireAuth);
+
+    const preLoginJsonParser = express.json({ limit: '300kb' });
+    const defaultJsonParser = express.json({ limit: DEFAULT_API_JSON_BODY_LIMIT });
+    const importJsonParser = express.json({ limit: API_JSON_BODY_LIMIT });
+
     app.use((req: Request, res: Response, next: NextFunction) => {
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Content-Security-Policy', buildCspHeader(req));
+      const reqPath = req.path.toLowerCase();
+      if (reqPath === '/api/support-ticket/pre-login') {
+        preLoginJsonParser(req, res, next);
+        return;
+      }
+      if (reqPath === '/api/db/import') {
+        importJsonParser(req, res, next);
+        return;
+      }
+      defaultJsonParser(req, res, next);
+    });
+    app.use((error: any, req: Request, res: Response, next: NextFunction) => {
+      if (error?.type === 'entity.too.large') {
+        const reqPath = req.path.toLowerCase();
+        res.status(413).json({
+          error:
+            reqPath === '/api/support-ticket/pre-login'
+              ? 'Request body is too large.'
+              : reqPath === '/api/db/import'
+                ? `Request body is too large. JSON imports are limited to ${API_JSON_BODY_LIMIT}; use Backup/Restore for full database migration.`
+                : `Request body is too large. JSON requests are limited to ${DEFAULT_API_JSON_BODY_LIMIT}.`,
+        });
+        return;
+      }
+      next(error);
+    });
+    // Restore empty body default for Express 5 compatibility.
+    app.use((req: Request, _res: Response, next: NextFunction) => {
+      if (req.body === undefined) req.body = {};
       next();
     });
-
-    // ── Auth middleware (skips /api/health and /api/auth) ─────────────
-    app.use(requireAuth);
 
     // ── API health check ───────────────────────────────────────────────
     app.get('/api/health', (_req: Request, res: Response) => {

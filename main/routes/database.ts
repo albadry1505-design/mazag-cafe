@@ -475,16 +475,10 @@ router.post(
                 }
 
                 const currentCols = getTableColumns(db, tableName);
-                // Validate and filter column names to prevent SQL injection
-                const importCols =
-                  tableName === 'product_variants' ||
-                  tableName === 'addons' ||
-                  tableName === 'order_item_addons' ||
-                  tableName === 'orders'
-                    ? Array.from(
-                        new Set(rows.flatMap((row) => Object.keys(row).filter(isSafeIdentifier))),
-                      )
-                    : Object.keys(rows[0]).filter(isSafeIdentifier);
+                // Collect safe identifiers across every row so sparse/optional keys on later rows are never dropped.
+                const importCols = Array.from(
+                  new Set(rows.flatMap((row) => Object.keys(row).filter(isSafeIdentifier))),
+                );
                 const commonCols = importCols.filter(
                   (c) => currentCols.includes(c) && isSafeIdentifier(c),
                 );
